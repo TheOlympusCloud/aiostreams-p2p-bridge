@@ -77,6 +77,8 @@ test('readConfig needs the upstream addons and the public URL', () => {
   assert.equal(cfg.publicUrl, PUBLIC);
   assert.equal(cfg.torrServerUrl, 'http://torrserver:8090');
   assert.equal(cfg.port, 8099);
+  assert.equal(cfg.host, undefined, 'all interfaces unless HOST is set');
+  assert.equal(readConfig({ UPSTREAM_ADDONS: 'https://a.example', PUBLIC_URL: PUBLIC, HOST: '127.0.0.1' }).host, '127.0.0.1');
   assert.deepEqual(cfg.torrServerSettings, {
     CacheSize: 512 * 1024 * 1024,
     ConnectionsLimit: 50,

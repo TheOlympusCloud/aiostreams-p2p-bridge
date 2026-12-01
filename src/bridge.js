@@ -38,6 +38,7 @@ export function readConfig(env) {
     publicUrl: env.PUBLIC_URL.replace(/\/+$/, ''),
     torrServerUrl: (env.TORRSERVER_URL ?? 'http://torrserver:8090').replace(/\/+$/, ''),
     port: positive('PORT', 8099),
+    host: env.HOST || undefined, // all interfaces; 127.0.0.1 when Jellyfin runs on the same machine
     torrServerSettings: {
       CacheSize: positive('CACHE_SIZE_MB', 256) * 1024 * 1024,
       ConnectionsLimit: positive('CONNECTIONS_LIMIT', 50),

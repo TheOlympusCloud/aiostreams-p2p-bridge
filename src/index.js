@@ -2,7 +2,7 @@ import { readConfig, createBridge, applyTorrServerSettings } from './bridge.js';
 
 const config = readConfig(process.env);
 
-createBridge(config).listen(config.port, () => {
+createBridge(config).listen(config.port, config.host, () => {
   console.log(`P2P bridge on port ${config.port}, manifest at ${config.publicUrl}/manifest.json`);
   console.log(`${config.upstreams.length} upstream addon(s), TorrServer at ${config.torrServerUrl}`);
 });
