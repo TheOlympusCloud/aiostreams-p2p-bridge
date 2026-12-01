@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for an old Node.js in install.test.js.
+case "$1" in -p) echo 18 ;; *) echo v18.20.0 ;; esac
