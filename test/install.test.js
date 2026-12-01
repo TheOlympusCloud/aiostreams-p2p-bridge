@@ -1,0 +1,89 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const repo = new URL('..', import.meta.url).pathname;
+
+// install.sh as root on a systemd machine, with id, useradd and systemctl stubbed and every
+// path in a temporary directory.
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'install-test-'));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const stub = (name, body) => {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  };
+  stub('id', '[ "$1" = -u ] && echo 0 || exit 1');
+  stub('useradd', `echo "useradd $*" >> ${dir}/calls`);
+  stub('systemctl', `echo "systemctl $*" >> ${dir}/calls`);
+  // The layout of GitHub's archive of a branch: everything under one top folder.
+  const source = join(dir, 'main.tar.gz');
+  execFileSync('tar', ['-czf', source, '--transform', 's,^,aiostreams-p2p-bridge-main/,', 'package.json', 'src'], { cwd: repo });
+  const app = join(dir, 'opt');
+  mkdirSync(app);
+  writeFileSync(join(app, 'torrserver.version'), 'MatriX.152\n'); // skips the TorrServer download
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    SOURCE: `file://${source}`,
+    APP: app,
+    ENV_FILE: join(dir, 'bridge.env'),
+    UNIT_DIR: dir,
+    NODE: process.execPath,
+  };
+  const run = () => execFileSync('bash', [join(repo, 'install.sh')], { env, encoding: 'utf8' });
+  const read = (name) => readFileSync(join(dir, name), 'utf8');
+  return { dir, app, env, run, read };
+}
+
+test('install.sh installs the bridge and both services, listening on localhost only', () => {
+  const { app, run, read } = setup();
+  run();
+  assert.ok(existsSync(join(app, 'src', 'bridge.js')));
+  assert.ok(existsSync(join(app, 'package.json')));
+
+  const settings = read('bridge.env');
+  assert.match(settings, /^UPSTREAM_ADDONS=https:\/\/torrentio\.strem\.fun\/manifest\.json$/m);
+  assert.match(settings, /^PUBLIC_URL=http:\/\/127\.0\.0\.1:8099$/m);
+  assert.match(settings, /^HOST=127\.0\.0\.1$/m);
+  assert.match(settings, /^TORRSERVER_URL=http:\/\/127\.0\.0\.1:8090$/m);
+
+  const ts = read('aiostreams-p2p-torrserver.service');
+  assert.match(ts, new RegExp(`^ExecStart=${app}/torrserver --ip 127\\.0\\.0\\.1 --port 8090 --path /var/lib/aiostreams-p2p-torrserver$`, 'm'));
+  assert.match(ts, /^User=aiostreams-p2p$/m);
+  const bridge = read('aiostreams-p2p-bridge.service');
+  assert.match(bridge, new RegExp(`^ExecStart=${process.execPath} ${app}/src/index\\.js$`, 'm'));
+  assert.match(bridge, /^EnvironmentFile=.*bridge\.env$/m);
+  assert.match(bridge, /^User=aiostreams-p2p$/m);
+
+  const calls = read('calls');
+  assert.match(calls, /^useradd --system .*aiostreams-p2p$/m);
+  assert.match(calls, /^systemctl enable aiostreams-p2p-torrserver aiostreams-p2p-bridge$/m);
+  assert.match(calls, /^systemctl restart aiostreams-p2p-torrserver aiostreams-p2p-bridge$/m);
+});
+
+test('install.sh run again updates the code and keeps the settings', () => {
+  const { dir, app, run, read } = setup();
+  run();
+  writeFileSync(join(dir, 'bridge.env'), 'UPSTREAM_ADDONS=https://mine.example/manifest.json\n');
+  writeFileSync(join(app, 'src', 'stale.js'), '');
+  run();
+  assert.equal(read('bridge.env'), 'UPSTREAM_ADDONS=https://mine.example/manifest.json\n');
+  assert.ok(!existsSync(join(app, 'src', 'stale.js')), 'old sources are replaced, not merged');
+});
+
+test('install.sh refuses to run without root or without Node.js 22+', () => {
+  const { env } = setup();
+  const fails = (extra, message) =>
+    assert.throws(
+      () => execFileSync('bash', [join(repo, 'install.sh')], { env: { ...env, ...extra }, stdio: 'pipe' }),
+      (err) => message.test(err.stderr)
+    );
+  fails({ PATH: process.env.PATH }, /run this as root/); // the real id: not root
+  fails({ NODE: '/nonexistent/node' }, /Node\.js 22 or newer not found/);
+  fails({ NODE: join(repo, 'test', 'fixtures', 'node18') }, /Node\.js 22 or newer needed/);
+});

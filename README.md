@@ -18,10 +18,47 @@ Clients never see these links: Gelato always streams through the Jellyfin server
 
 ## Deploy (about 15 minutes)
 
-You need Docker with Compose on the server, and Jellyfin 12 with Gelato and AIOStreams already
-working (searching and opening titles in Jellyfin works; only playback of torrents fails).
+You need Jellyfin 12 with Gelato and AIOStreams already working (searching and opening titles in
+Jellyfin works; only playback of torrents fails).
 
-### 1. Start the bridge and TorrServer
+### 1a. Install without Docker (one command)
+
+On the machine or LXC container that runs Jellyfin and AIOStreams, which needs systemd and
+Node.js 22 or newer (AIOStreams already needs Node.js 24), run as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TheOlympusCloud/aiostreams-p2p-bridge/main/install.sh | sudo bash
+```
+
+It installs the bridge and TorrServer in `/opt/aiostreams-p2p-bridge` as two systemd services
+(`aiostreams-p2p-bridge`, `aiostreams-p2p-torrserver`). Both start at boot, restart if they crash,
+run as their own `aiostreams-p2p` user, and listen on `127.0.0.1` only, since Jellyfin and AIOStreams
+are on the same machine. It ends with `Done. In AIOStreams, add http://127.0.0.1:8099/manifest.json
+as a custom addon.`
+
+The settings are in `/etc/aiostreams-p2p-bridge.env`. They work as they are, with Torrentio's
+default providers. To choose Torrentio's providers, languages and qualities, open
+<https://torrentio.strem.fun/configure> (**no debrid service**), copy the manifest URL into
+`UPSTREAM_ADDONS` and run `systemctl restart aiostreams-p2p-bridge`.
+
+Check it with Sintel (a Creative Commons film) as the test title; the list depends on your addon:
+
+```sh
+curl http://127.0.0.1:8099/stream/movie/tt1727587.json   # streams with "url": "http://127.0.0.1:8099/play/…"
+```
+
+- **Update:** run the same command again. It keeps your settings.
+- **Logs:** `journalctl -u aiostreams-p2p-bridge -u aiostreams-p2p-torrserver -f`
+- **Uninstall:**
+  ```sh
+  systemctl disable --now aiostreams-p2p-bridge aiostreams-p2p-torrserver
+  rm -r /opt/aiostreams-p2p-bridge /etc/aiostreams-p2p-bridge.env /etc/systemd/system/aiostreams-p2p-*.service /var/lib/aiostreams-p2p-torrserver
+  systemctl daemon-reload && userdel aiostreams-p2p
+  ```
+
+Then continue with step 2.
+
+### 1b. Or run it with Docker Compose
 
 ```sh
 git clone https://github.com/TheOlympusCloud/aiostreams-p2p-bridge.git
@@ -65,7 +102,8 @@ docker exec jellyfin curl -sI http://192.168.1.10:8099/manifest.json   # HTTP/1.
 1. Open your AIOStreams web UI and sign in to your config.
 2. **Addons → Marketplace**: find **Custom** and add it with
    - Name: `P2P Bridge`
-   - Manifest URL: `http://192.168.1.10:8099/manifest.json` (your `PUBLIC_URL` + `/manifest.json`)
+   - Manifest URL: `http://127.0.0.1:8099/manifest.json` with the installer; with Docker, your
+     `PUBLIC_URL` + `/manifest.json`, e.g. `http://192.168.1.10:8099/manifest.json`
    - Timeout: `10000` ms (the bridge waits up to 8 s for its upstream addons)
 3. In **My Addons**, move `P2P Bridge` above your torrent addons (Torrentio, …).
 4. Keep your torrent addons if Stremio still uses this config: Gelato ignores their torrent results and
@@ -79,8 +117,8 @@ docker exec jellyfin curl -sI http://192.168.1.10:8099/manifest.json   # HTTP/1.
 
 Jellyfin **Dashboard → Plugins → Gelato → Playback → Streams**:
 
-- **Allow streams from the local network**: on (the default). The bridge's links point at your LAN,
-  and Gelato drops them when this is off.
+- **Allow streams from the local network**: on (the default). The bridge's links point at this
+  machine or your LAN, and Gelato drops them when this is off.
 - **Try the next stream when one doesn't start**: **off**. It gives a stream 5 seconds to send its
   first bytes; a torrent that is still finding peers misses that, and Gelato then skips it.
 - **Probe streams before playback**: on. Opening a title's page then already starts its torrent.
@@ -97,10 +135,10 @@ The first start of a torrent takes from a few seconds to about a minute (see lim
 
 ## TorrServer settings
 
-The bridge applies these to TorrServer from `.env` every time it starts, so there's no need to open
-TorrServer's own web UI.
+The bridge applies these to TorrServer every time it starts, from `/etc/aiostreams-p2p-bridge.env`
+(installer) or `.env` (Docker), so there's no need to open TorrServer's own web UI.
 
-| `.env` | Default | Recommendation |
+| Setting | Default | Recommendation |
 |---|---|---|
 | `CACHE_SIZE_MB` | `256` | RAM cache per playing torrent. 256 for 1080p; 512–1024 for 4K remuxes if the server has the RAM. |
 | `CONNECTIONS_LIMIT` | `50` | Peer connections per torrent. Raise to 100 for 4K or slow swarms; lower to 25 on a weak upload line. |
@@ -114,9 +152,10 @@ Settings the bridge leaves at TorrServer's defaults, on purpose:
   TorrServer to preload; Jellyfin starts reading at once, which fills the cache the same way.
 - **Read-ahead** (95 %) and **responsive mode** (on): already right for streaming.
 
-TorrServer's data (settings, torrent list) lives in `./torrserver`. Its web UI has no login, so the
-compose file doesn't publish its port. To look at it from the server itself, uncomment the `ports`
-lines under `torrserver` and open `http://127.0.0.1:8090`.
+TorrServer's data (settings, torrent list) lives in `/var/lib/aiostreams-p2p-torrserver`
+(installer) or `./torrserver` (Docker). Its web UI has no login, so it only listens on `127.0.0.1`
+(installer) or isn't published at all (Docker). To look at it with Docker, uncomment the `ports`
+lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself.
 
 ## Known limitations
 
@@ -132,19 +171,23 @@ lines under `torrserver` and open `http://127.0.0.1:8090`.
   Android TV, Swiftfin/Infuse), not in the browser.
 - **Your home IP joins the swarm.** While something plays, TorrServer downloads from and uploads to
   other peers with your IP, like Stremio does today. There's no VPN in this setup.
-- **No incoming peer connections.** TorrServer's BitTorrent port isn't published, so only outgoing
-  connections are used. That's fine for popular torrents; very small swarms may find fewer peers.
+- **No incoming peer connections.** Unless you forward TorrServer's BitTorrent port on your router,
+  only outgoing connections are used. That's fine for popular torrents; very small swarms may find
+  fewer peers.
 - **Trackers from the addon aren't used.** TorrServer finds peers through DHT and its own tracker
   list, which covers public torrents; a torrent known only to one tracker may not start.
 - **Season packs.** The bridge picks the file by the name the addon gives. Without a name it uses the
   addon's file index, which matches for the usual (sorted) torrents, and otherwise the largest file.
 - **No login on the bridge.** Anyone who can reach port 8099 can stream through it and make your
-  server join swarms. Keep it on your LAN; don't put it behind a public reverse proxy.
+  server join swarms. The installer keeps it on `127.0.0.1`; with Docker, keep it on your LAN and
+  don't put it behind a public reverse proxy.
 
 ## Troubleshooting
 
-- `docker compose logs -f bridge`: upstream addon errors and torrents that got no metadata.
-- `docker compose logs -f torrserver`: TorrServer itself.
+- `journalctl -u aiostreams-p2p-bridge -f` (installer) or `docker compose logs -f bridge`: upstream
+  addon errors and torrents that got no metadata.
+- `journalctl -u aiostreams-p2p-torrserver -f` or `docker compose logs -f torrserver`: TorrServer
+  itself.
 - Jellyfin **Dashboard → Logs**: lines with `Gelato`. `Invalid stream` or `P2P stream, skipping`
   means a stream reached Gelato without an HTTP link: check that the bridge is in AIOStreams and that
   its results show up for that title.
@@ -154,7 +197,7 @@ lines under `torrserver` and open `http://127.0.0.1:8090`.
 Node 22+ with no dependencies.
 
 ```sh
-npm test                                   # unit tests and tests against fake addons/TorrServer
+npm test                                   # unit tests, tests against fake addons/TorrServer, install.sh
 UPSTREAM_ADDONS=https://… PUBLIC_URL=http://127.0.0.1:8099 TORRSERVER_URL=http://127.0.0.1:8090 npm start
 ```
 
