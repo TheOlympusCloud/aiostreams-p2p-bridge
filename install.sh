@@ -6,6 +6,8 @@
 #
 # Running it again updates both and keeps your settings.
 set -euo pipefail
+# The service user reads what root installs, whatever umask root's shell has.
+umask 022
 
 SOURCE="${SOURCE:-https://github.com/TheOlympusCloud/aiostreams-p2p-bridge/archive/refs/heads/main.tar.gz}"
 APP="${APP:-/opt/aiostreams-p2p-bridge}"

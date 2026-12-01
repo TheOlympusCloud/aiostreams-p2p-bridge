@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -74,6 +74,14 @@ test('install.sh run again updates the code and keeps the settings', () => {
   run();
   assert.equal(read('bridge.env'), 'UPSTREAM_ADDONS=https://mine.example/manifest.json\n');
   assert.ok(!existsSync(join(app, 'src', 'stale.js')), 'old sources are replaced, not merged');
+});
+
+test('install.sh leaves the code readable by the service user under a strict root umask', () => {
+  const { app, env } = setup();
+  execFileSync('bash', ['-c', 'umask 077 && exec bash "$0"', join(repo, 'install.sh')], { env, stdio: 'pipe' });
+  for (const path of ['src', 'src/bridge.js', 'package.json']) {
+    assert.equal(statSync(join(app, path)).mode & 0o004, 0o004, `${path} is readable by others`);
+  }
 });
 
 test('install.sh refuses to run without root or without Node.js 22+', () => {
