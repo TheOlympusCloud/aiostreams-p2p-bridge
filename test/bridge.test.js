@@ -11,6 +11,7 @@ import {
 
 const HASH = '08ada5a7a6183aae1e09d831df6748d566095a10';
 const DEAD = 'dddddddddddddddddddddddddddddddddddddddd';
+const SLOW = '5555555555555555555555555555555555555555';
 const PUBLIC = 'http://192.168.1.10:8099';
 
 test('toHttpStream turns a torrent into a bridge URL and keeps what AIOStreams sorts on', () => {
@@ -83,10 +84,27 @@ test('readConfig needs the upstream addons and the public URL', () => {
   });
 });
 
+test('readConfig takes the stremio:// link an Install button gives and rejects other non-URLs', () => {
+  const base = { PUBLIC_URL: PUBLIC };
+  assert.deepEqual(
+    readConfig({ ...base, UPSTREAM_ADDONS: 'stremio://torrentio.strem.fun/x=1/manifest.json' }).upstreams,
+    ['https://torrentio.strem.fun/x=1']
+  );
+  assert.throws(() => readConfig({ ...base, UPSTREAM_ADDONS: 'torrentio.strem.fun/manifest.json' }), /not an http/);
+  assert.throws(() => readConfig({ UPSTREAM_ADDONS: 'https://a.example', PUBLIC_URL: '192.168.1.10:8099' }), /not an http/);
+});
+
+test('readConfig uses the default for an empty setting and rejects a non-number', () => {
+  const base = { UPSTREAM_ADDONS: 'https://a.example', PUBLIC_URL: PUBLIC };
+  assert.equal(readConfig({ ...base, CACHE_SIZE_MB: '' }).torrServerSettings.CacheSize, 256 * 1024 * 1024);
+  assert.throws(() => readConfig({ ...base, CONNECTIONS_LIMIT: 'abc' }), /CONNECTIONS_LIMIT/);
+  assert.throws(() => readConfig({ ...base, DISCONNECT_TIMEOUT: '0' }), /DISCONNECT_TIMEOUT/);
+});
+
 // --- against fake upstream addons and a fake TorrServer ---
 
 const VIDEO = Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 251));
-const seen = { plays: [], settings: null };
+const seen = { plays: [], settings: null, slowClosed: false };
 let upstream, upstreamDown, torrServer, bridge, bridgeUrl;
 
 function listen(server) {
@@ -130,6 +148,12 @@ before(async () => {
       return res.end('{"error":"torrent connection timeout"}');
     }
     if (u.searchParams.has('stat')) return res.end(JSON.stringify({ file_stats: FILES }));
+    if (u.searchParams.get('link') === SLOW) {
+      // A long file still downloading: the body never ends on its own.
+      res.on('close', () => (seen.slowClosed = true));
+      res.writeHead(200, { 'content-length': 1e9 });
+      return res.write(Buffer.alloc(65536));
+    }
     if (u.searchParams.has('play')) {
       seen.plays.push({ method: req.method, path: u.pathname, index: u.searchParams.get('index'), range: req.headers.range });
       const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '');
@@ -207,6 +231,27 @@ test('play answers HEAD with the headers only', async () => {
 test('play reports a torrent without peers as a gateway timeout', async () => {
   const res = await fetch(`${bridgeUrl}/play/${DEAD}/0/x.mkv`);
   assert.equal(res.status, 504);
+});
+
+test('play stops reading from TorrServer when the client goes away', async () => {
+  const client = new AbortController();
+  const res = await fetch(`${bridgeUrl}/play/${SLOW}/0`, { signal: client.signal });
+  await res.body.getReader().read();
+  client.abort();
+  for (let i = 0; i < 100 && !seen.slowClosed; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(seen.slowClosed, true);
+});
+
+test('play tells an unreachable TorrServer apart from a torrent without peers', async () => {
+  const lonely = createBridge({ upstreams: [], publicUrl: PUBLIC, torrServerUrl: 'http://127.0.0.1:1' });
+  const url = await listen(lonely);
+  try {
+    const res = await fetch(`${url}/play/${HASH}/0`);
+    assert.equal(res.status, 502);
+    assert.match((await res.json()).error, /TorrServer/);
+  } finally {
+    lonely.close();
+  }
 });
 
 test('applyTorrServerSettings changes only the given settings', async () => {

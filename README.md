@@ -33,7 +33,7 @@ Edit `.env`:
 
 - `UPSTREAM_ADDONS`: the manifest URL of your torrent addon. For Torrentio, open
   <https://torrentio.strem.fun/configure>, pick providers, languages and qualities, **no debrid
-  service**, and copy the manifest URL that **Install** shows (it ends in `/manifest.json`). Several
+  service**, and copy the manifest URL (ends in `/manifest.json`; the `stremio://` link behind **Install** works too). Several
   addons: separate the URLs with commas.
 - `PUBLIC_URL`: `http://<server LAN IP>:8099`, e.g. `http://192.168.1.10:8099`. Jellyfin and
   AIOStreams must both reach this address, so don't use `localhost` unless both run with host

@@ -20,19 +20,28 @@ const MANIFEST = {
 export function readConfig(env) {
   const upstreams = (env.UPSTREAM_ADDONS ?? '')
     .split(',')
-    .map((u) => u.trim().replace(/\/manifest\.json$/, ''))
+    // An addon's Install button links to stremio://, which is the same addon over https.
+    .map((u) => u.trim().replace(/^stremio:\/\//, 'https://').replace(/\/manifest\.json$/, ''))
     .filter(Boolean);
   if (!upstreams.length) throw new Error('UPSTREAM_ADDONS is not set: give one or more addon manifest URLs, comma-separated');
   if (!env.PUBLIC_URL) throw new Error('PUBLIC_URL is not set: give the URL Jellyfin reaches this bridge on');
+  for (const url of [...upstreams, env.PUBLIC_URL]) {
+    if (!/^https?:\/\/[^/]/.test(url)) throw new Error(`${url} is not an http(s) URL`);
+  }
+  const positive = (name, fallback) => {
+    const value = Number(env[name] || fallback);
+    if (!(value > 0)) throw new Error(`${name} must be a positive number`);
+    return value;
+  };
   return {
     upstreams,
     publicUrl: env.PUBLIC_URL.replace(/\/+$/, ''),
     torrServerUrl: (env.TORRSERVER_URL ?? 'http://torrserver:8090').replace(/\/+$/, ''),
-    port: Number(env.PORT ?? 8099),
+    port: positive('PORT', 8099),
     torrServerSettings: {
-      CacheSize: Number(env.CACHE_SIZE_MB ?? 256) * 1024 * 1024,
-      ConnectionsLimit: Number(env.CONNECTIONS_LIMIT ?? 50),
-      TorrentDisconnectTimeout: Number(env.DISCONNECT_TIMEOUT ?? 60),
+      CacheSize: positive('CACHE_SIZE_MB', 256) * 1024 * 1024,
+      ConnectionsLimit: positive('CONNECTIONS_LIMIT', 50),
+      TorrentDisconnectTimeout: positive('DISCONNECT_TIMEOUT', 60),
     },
   };
 }
@@ -105,6 +114,10 @@ async function play(req, res, ts, hash, fileIdx, filename) {
     signal: AbortSignal.any([aborted.signal, AbortSignal.timeout(METADATA_TIMEOUT_MS)]),
   }).catch((err) => err);
   if (aborted.signal.aborted) return; // the client left while the torrent was loading
+  if (stat instanceof Error && stat.name !== 'TimeoutError') {
+    console.error(`TorrServer unreachable: ${stat.cause?.message ?? stat.message}`);
+    return sendJson(res, 502, { error: 'TorrServer unreachable' });
+  }
   if (stat instanceof Error || !stat.ok) {
     console.warn(`no metadata for ${hash}: ${stat.message ?? `TorrServer HTTP ${stat.status}`}`);
     return sendJson(res, 504, { error: 'torrent metadata not found in time (no peers?)' });
