@@ -1,0 +1,24 @@
+services:
+  torrserver:
+    # Pinned: the image's "latest" tag follows whichever release line was tagged last.
+    image: ghcr.io/yourok/torrserver:MatriX.152
+    restart: unless-stopped
+    environment:
+      TS_DONTKILL: "1"
+    volumes:
+      - ./torrserver:/opt/ts/config
+    # No published port: only the bridge talks to TorrServer, whose web UI has no login.
+    # To use the UI from the server itself, uncomment:
+    # ports:
+    #   - "127.0.0.1:8090:8090"
+
+  bridge:
+    build: .
+    # Node as PID 1 ignores SIGTERM; tini stops the bridge at once instead of after 10 s.
+    init: true
+    restart: unless-stopped
+    depends_on:
+      - torrserver
+    env_file: .env
+    ports:
+      - "8099:8099"

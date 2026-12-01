@@ -1,0 +1,14 @@
+{
+  "name": "aiostreams-p2p-bridge",
+  "version": "0.1.0",
+  "description": "Stremio addon that turns torrent results into HTTP streams served by TorrServer, for AIOStreams and Jellyfin/Gelato",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  }
+}
