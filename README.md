@@ -30,6 +30,8 @@ Node.js 22 or newer (AIOStreams already needs Node.js 24), run as root:
 curl -fsSL https://raw.githubusercontent.com/TheOlympusCloud/aiostreams-p2p-bridge/main/install.sh | sudo bash
 ```
 
+Already in a root shell (usual in an LXC container, which often has no `sudo`)? Leave out `sudo`.
+
 It installs the bridge and TorrServer in `/opt/aiostreams-p2p-bridge` as two systemd services
 (`aiostreams-p2p-bridge`, `aiostreams-p2p-torrserver`). Both start at boot, restart if they crash,
 run as their own `aiostreams-p2p` user, and listen on `127.0.0.1` only, since Jellyfin and AIOStreams
