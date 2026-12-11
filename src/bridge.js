@@ -57,7 +57,7 @@ export function toHttpStream(stream, publicUrl) {
     .filter((s) => typeof s === 'string' && s.startsWith('tracker:'))
     .map((s) => s.slice('tracker:'.length))
     .filter(isTracker);
-  const query = trackers.map((t) => `tr=${encodeURIComponent(t)}`).join('&');
+  const query = trackerQuery(trackers);
   const url = `${publicUrl}/play/${infoHash.toLowerCase()}/${fileIdx ?? -1}${filename ? `/${encodeURIComponent(filename)}` : ''}${query ? `?${query}` : ''}`;
   return { ...rest, url };
 }
@@ -65,6 +65,10 @@ export function toHttpStream(stream, publicUrl) {
 /** Only real tracker URLs go to TorrServer, whoever wrote the /play URL. */
 function isTracker(url) {
   return /^(udp|https?|wss?):\/\/[^/\s]/i.test(url);
+}
+
+function trackerQuery(trackers) {
+  return new URLSearchParams(trackers.map((t) => ['tr', t])).toString();
 }
 
 /**
@@ -120,7 +124,7 @@ async function play(req, res, ts, hash, fileIdx, filename, trackers) {
   const aborted = new AbortController();
   res.on('close', () => aborted.abort());
   const link = encodeURIComponent(
-    trackers.length ? `magnet:?xt=urn:btih:${hash}${trackers.map((t) => `&tr=${encodeURIComponent(t)}`).join('')}` : hash
+    trackers.length ? `magnet:?xt=urn:btih:${hash}&${trackerQuery(trackers)}` : hash
   );
 
   // Adds the torrent to TorrServer and waits for its metadata (file list).
@@ -159,7 +163,7 @@ async function play(req, res, ts, hash, fileIdx, filename, trackers) {
 export function createBridge({ upstreams, publicUrl, torrServerUrl }) {
   return http.createServer(async (req, res) => {
     try {
-      const [path, query = ''] = req.url.split(/\?(.*)/s);
+      const { pathname: path, searchParams } = new URL(req.url, 'http://bridge');
       let m;
       if (req.method === 'GET' && path === '/manifest.json') return sendJson(res, 200, MANIFEST);
       if (req.method === 'GET' && (m = /^\/stream\/([a-z]+)\/([^/]+)\.json$/.exec(path))) {
@@ -168,7 +172,7 @@ export function createBridge({ upstreams, publicUrl, torrServerUrl }) {
         return sendJson(res, 200, { streams });
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/play\/([0-9a-f]{40})\/(-?\d+)(?:\/([^/]+))?$/.exec(path))) {
-        const trackers = new URLSearchParams(query).getAll('tr').filter(isTracker);
+        const trackers = searchParams.getAll('tr').filter(isTracker);
         return await play(req, res, torrServerUrl, m[1], Number(m[2]), m[3] && decodeURIComponent(m[3]), trackers);
       }
       sendJson(res, 404, { error: 'not found' });
