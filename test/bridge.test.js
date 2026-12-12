@@ -29,13 +29,28 @@ test('toHttpStream turns a torrent into a bridge URL and keeps what AIOStreams s
   assert.deepEqual(out, {
     name: 'Torrentio\n1080p',
     title: 'Sintel.2010.1080p.mkv\n👤 12 💾 1.2 GB',
-    url: `${PUBLIC}/play/${HASH}/5/Sintel%202010%20%5B1080p%5D.mkv`,
+    url: `${PUBLIC}/play/${HASH}/5/Sintel%202010%20%5B1080p%5D.mkv?tr=udp%3A%2F%2Ftracker.example%3A1337`,
     behaviorHints: { bingeGroup: 'torrentio|1080p', filename: 'Sintel 2010 [1080p].mkv', videoSize: 123 },
   });
 });
 
 test('toHttpStream marks a missing fileIdx and filename', () => {
   assert.equal(toHttpStream({ infoHash: HASH }, PUBLIC).url, `${PUBLIC}/play/${HASH}/-1`);
+});
+
+test('toHttpStream passes on only the http, udp and ws trackers of a stream', () => {
+  const sources = [
+    'tracker:udp://a.example:80/announce',
+    'tracker:http://b.example/ann?magnet',
+    'tracker:wss://c.example',
+    'tracker:file:///etc/passwd',
+    'tracker:javascript:alert(1)',
+    `dht:${HASH}`,
+    42,
+  ];
+  const { searchParams } = new URL(toHttpStream({ infoHash: HASH, sources }, PUBLIC).url);
+  assert.deepEqual(searchParams.getAll('tr'), ['udp://a.example:80/announce', 'http://b.example/ann?magnet', 'wss://c.example']);
+  assert.equal(toHttpStream({ infoHash: HASH, sources: 'tracker:udp://a.example' }, PUBLIC).url, `${PUBLIC}/play/${HASH}/-1`);
 });
 
 test('toHttpStream skips streams that are not plain torrents', () => {
@@ -106,7 +121,7 @@ test('readConfig uses the default for an empty setting and rejects a non-number'
 // --- against fake upstream addons and a fake TorrServer ---
 
 const VIDEO = Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 251));
-const seen = { plays: [], settings: null, slowClosed: false };
+const seen = { plays: [], stats: [], settings: null, slowClosed: false };
 let upstream, upstreamDown, torrServer, bridge, bridgeUrl;
 
 function listen(server) {
@@ -149,7 +164,10 @@ before(async () => {
       res.statusCode = 500;
       return res.end('{"error":"torrent connection timeout"}');
     }
-    if (u.searchParams.has('stat')) return res.end(JSON.stringify({ file_stats: FILES }));
+    if (u.searchParams.has('stat')) {
+      seen.stats.push(u.searchParams.get('link'));
+      return res.end(JSON.stringify({ file_stats: FILES }));
+    }
     if (u.searchParams.get('link') === SLOW) {
       // A long file still downloading: the body never ends on its own.
       res.on('close', () => (seen.slowClosed = true));
@@ -157,7 +175,7 @@ before(async () => {
       return res.write(Buffer.alloc(65536));
     }
     if (u.searchParams.has('play')) {
-      seen.plays.push({ method: req.method, path: u.pathname, index: u.searchParams.get('index'), range: req.headers.range });
+      seen.plays.push({ method: req.method, path: u.pathname, link: u.searchParams.get('link'), index: u.searchParams.get('index'), range: req.headers.range });
       const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '');
       const start = m ? Number(m[1]) : 0;
       const end = m && m[2] ? Number(m[2]) : VIDEO.length - 1;
@@ -218,8 +236,22 @@ test('play streams the named file from TorrServer and passes Range through', asy
   assert.equal(res.headers.get('x-not-forwarded'), null);
   assert.deepEqual(Buffer.from(await res.arrayBuffer()), VIDEO.subarray(100, 200));
   assert.deepEqual(seen.plays, [
-    { method: 'GET', path: '/stream/zz-Show.S01E03.mkv', index: '4', range: 'bytes=100-199' },
+    { method: 'GET', path: '/stream/zz-Show.S01E03.mkv', link: HASH, index: '4', range: 'bytes=100-199' },
   ]);
+});
+
+test('play hands TorrServer the trackers from the URL as a magnet link', async () => {
+  seen.plays.length = 0;
+  seen.stats.length = 0;
+  const tr = ['udp://a.example:80/announce', 'http://b.example/ann?magnet'];
+  const query = [...tr, 'file:///etc/passwd'].map((t) => `tr=${encodeURIComponent(t)}`).join('&');
+  const res = await fetch(`${bridgeUrl}/play/${HASH}/3/zz-Show.S01E03.mkv?${query}`);
+  assert.equal(res.status, 200);
+  await res.arrayBuffer();
+  const magnet = `magnet:?xt=urn:btih:${HASH}&tr=${encodeURIComponent(tr[0])}&tr=${encodeURIComponent(tr[1])}`;
+  assert.deepEqual(seen.stats, [magnet]);
+  assert.equal(seen.plays[0].link, magnet);
+  assert.equal(seen.plays[0].index, '4');
 });
 
 test('play answers HEAD with the headers only', async () => {

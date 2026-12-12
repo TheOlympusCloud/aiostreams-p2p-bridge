@@ -176,8 +176,6 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
 - **No incoming peer connections.** Unless you forward TorrServer's BitTorrent port on your router,
   only outgoing connections are used. That's fine for popular torrents; very small swarms may find
   fewer peers.
-- **Trackers from the addon aren't used.** TorrServer finds peers through DHT and its own tracker
-  list, which covers public torrents; a torrent known only to one tracker may not start.
 - **Season packs.** The bridge picks the file by the name the addon gives. Without a name it uses the
   addon's file index, which matches for the usual (sorted) torrents, and otherwise the largest file.
 - **No login on the bridge.** Anyone who can reach port 8099 can stream through it and make your

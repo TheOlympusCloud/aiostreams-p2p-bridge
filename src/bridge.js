@@ -51,10 +51,24 @@ export function readConfig(env) {
 export function toHttpStream(stream, publicUrl) {
   const { infoHash, fileIdx, sources, ...rest } = stream;
   if (rest.url || !/^[0-9a-f]{40}$/i.test(infoHash ?? '')) return null;
-  // shortcut: the stream's trackers (sources) are dropped; TorrServer finds peers through DHT and its own tracker list. Pass them on if torrents stall on metadata.
   const filename = rest.behaviorHints?.filename;
-  const url = `${publicUrl}/play/${infoHash.toLowerCase()}/${fileIdx ?? -1}${filename ? `/${encodeURIComponent(filename)}` : ''}`;
+  // The torrent's own trackers find far more peers than DHT and TorrServer's default list alone.
+  const trackers = (Array.isArray(sources) ? sources : [])
+    .filter((s) => typeof s === 'string' && s.startsWith('tracker:'))
+    .map((s) => s.slice('tracker:'.length))
+    .filter(isTracker);
+  const query = trackerQuery(trackers);
+  const url = `${publicUrl}/play/${infoHash.toLowerCase()}/${fileIdx ?? -1}${filename ? `/${encodeURIComponent(filename)}` : ''}${query ? `?${query}` : ''}`;
   return { ...rest, url };
+}
+
+/** Only real tracker URLs go to TorrServer, whoever wrote the /play URL. */
+function isTracker(url) {
+  return /^(udp|https?|wss?):\/\/[^/\s]/i.test(url);
+}
+
+function trackerQuery(trackers) {
+  return new URLSearchParams(trackers.map((t) => ['tr', t])).toString();
 }
 
 /**
@@ -106,12 +120,15 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function play(req, res, ts, hash, fileIdx, filename) {
+async function play(req, res, ts, hash, fileIdx, filename, trackers) {
   const aborted = new AbortController();
   res.on('close', () => aborted.abort());
+  const link = encodeURIComponent(
+    trackers.length ? `magnet:?xt=urn:btih:${hash}&${trackerQuery(trackers)}` : hash
+  );
 
   // Adds the torrent to TorrServer and waits for its metadata (file list).
-  const stat = await fetch(`${ts}/stream?link=${hash}&stat`, {
+  const stat = await fetch(`${ts}/stream?link=${link}&stat`, {
     signal: AbortSignal.any([aborted.signal, AbortSignal.timeout(METADATA_TIMEOUT_MS)]),
   }).catch((err) => err);
   if (aborted.signal.aborted) return; // the client left while the torrent was loading
@@ -127,7 +144,7 @@ async function play(req, res, ts, hash, fileIdx, filename) {
   if (!file) return sendJson(res, 404, { error: 'torrent has no files' });
 
   const name = encodeURIComponent(file.path.split('/').pop());
-  const upstream = await fetch(`${ts}/stream/${name}?link=${hash}&index=${file.id}&play`, {
+  const upstream = await fetch(`${ts}/stream/${name}?link=${link}&index=${file.id}&play`, {
     method: req.method,
     headers: req.headers.range ? { range: req.headers.range } : {},
     signal: aborted.signal,
@@ -146,7 +163,7 @@ async function play(req, res, ts, hash, fileIdx, filename) {
 export function createBridge({ upstreams, publicUrl, torrServerUrl }) {
   return http.createServer(async (req, res) => {
     try {
-      const path = req.url.split('?')[0];
+      const { pathname: path, searchParams } = new URL(req.url, 'http://bridge');
       let m;
       if (req.method === 'GET' && path === '/manifest.json') return sendJson(res, 200, MANIFEST);
       if (req.method === 'GET' && (m = /^\/stream\/([a-z]+)\/([^/]+)\.json$/.exec(path))) {
@@ -155,7 +172,8 @@ export function createBridge({ upstreams, publicUrl, torrServerUrl }) {
         return sendJson(res, 200, { streams });
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/play\/([0-9a-f]{40})\/(-?\d+)(?:\/([^/]+))?$/.exec(path))) {
-        return await play(req, res, torrServerUrl, m[1], Number(m[2]), m[3] && decodeURIComponent(m[3]));
+        const trackers = searchParams.getAll('tr').filter(isTracker);
+        return await play(req, res, torrServerUrl, m[1], Number(m[2]), m[3] && decodeURIComponent(m[3]), trackers);
       }
       sendJson(res, 404, { error: 'not found' });
     } catch (err) {
