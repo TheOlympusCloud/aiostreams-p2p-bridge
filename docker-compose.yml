@@ -22,8 +22,10 @@ services:
     env_file: .env
     environment:
       DOWNLOAD_DIR: /movies
+      SERIES_DIR: /series
     volumes:
       - ./movies:/movies
+      - ./series:/series
     ports:
       - "8099:8099"
       - "8098:8098"

@@ -242,6 +242,17 @@ test('play streams the named file from TorrServer and passes Range through', asy
   ]);
 });
 
+test('play gives the named episode of a torrent, and never another one', async () => {
+  seen.plays.length = 0;
+  const get = async (episode) => {
+    const res = await fetch(`${bridgeUrl}/play/${HASH}/0/Show.S01?episode=${episode}`);
+    await res.arrayBuffer();
+    return res.status;
+  };
+  assert.deepEqual([await get('1x3'), await get('1x9')], [200, 404]);
+  assert.deepEqual(seen.plays.map((p) => p.index), ['4']);
+});
+
 test('play hands TorrServer the trackers from the URL as a magnet link', async () => {
   seen.plays.length = 0;
   seen.stats.length = 0;

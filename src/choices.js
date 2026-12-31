@@ -27,10 +27,13 @@ export function profileOf(id) {
   return language === undefined || resolution === undefined ? undefined : { language, resolution };
 }
 
-/** The language and resolution for automatic downloads, and by TMDB id the profiles from Seerr and the torrents chosen by hand. */
+/**
+ * The language and resolution for automatic downloads, the profiles Seerr sent for movies, the torrents
+ * chosen by hand, and the episodes that were downloaded once.
+ */
 export function loadChoices(dir) {
   const path = join(dir, FILE);
-  const none = { language: '', resolution: '', manual: {}, profiles: {} };
+  const none = { language: '', resolution: '', manual: {}, profiles: {}, finished: {} };
   try {
     return { ...none, ...JSON.parse(readFileSync(path, 'utf8')) };
   } catch (err) {

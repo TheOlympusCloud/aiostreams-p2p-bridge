@@ -7,38 +7,38 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { toHttpStream } from './bridge.js';
 import { loadChoices, saveChoices } from './choices.js';
+import { getJson, Seerr } from './seerr.js';
+import { VIDEO, episodeCode, parseKey, seasonFolder, seasonOf, seriesOf } from './series.js';
 import { measureSpeed, rankBySpeed, secondsLeft, videoSize } from './speed.js';
 
 const POLL_MS = 60_000;
 // A movie without a working torrent is searched again after this.
 const RETRY_MS = 60 * 60_000;
-const API_TIMEOUT_MS = 60_000;
 // A download is slow when it averages under a quarter of its measured speed for this long.
 const SLOW_MS = 10 * 60_000;
 // Other torrents are tested again for a slow download at most this often.
 const RETEST_MS = 60 * 60_000;
 // A download that takes longer than this looks for a faster torrent among the untested ones.
 const LONG_S = 30 * 60;
-// Movies downloaded at the same time: one torrent alone rarely fills the line.
+// Next to the finished files, so that a finished one only has to be renamed.
+const INCOMPLETE = '.incomplete';
+// Movies and episodes downloaded at the same time: one torrent alone rarely fills the line.
 const AT_ONCE = 4;
 
-async function getJson(name, url, headers) {
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
-  if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
-  return res.json();
+/** The folder and file name Jellyfin identifies a movie by. */
+export function movieName(movie) {
+  return `${withYear(movie)} [imdbid-${movie.imdbId}]`;
 }
 
-/** The folder and file name Jellyfin identifies a movie by. */
-export function movieName({ title, releaseDate, imdbId }) {
-  const safe = title.replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').slice(0, 60).replace(/^[. ]+|[. ]+$/g, '');
-  return `${safe}${releaseDate ? ` (${releaseDate.slice(0, 4)})` : ''} [imdbid-${imdbId}]`;
-}
+const safeName = (title) => title.replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').slice(0, 60).replace(/^[. ]+|[. ]+$/g, '');
+const withYear = ({ title, releaseDate }) => `${safeName(title)}${releaseDate ? ` (${releaseDate.slice(0, 4)})` : ''}`;
+const seriesTag = (tvdbId) => ` [tvdbid-${tvdbId}]`;
 
 const isImdbId = (id) => /^tt\d+$/.test(id ?? '');
 
 /** The partial file of a /play URL. One torrent can hold several videos, so the hash is not enough. */
-export function partName(tmdbId, url) {
-  return `${tmdbId}-${createHash('sha1').update(new URL(url).pathname).digest('hex')}.part`;
+export function partName(key, url) {
+  return `${key}-${createHash('sha1').update(new URL(url).pathname).digest('hex')}.part`;
 }
 
 /** Whether a torrent has the chosen language and resolution. An empty preference matches everything. */
@@ -49,15 +49,21 @@ export function matches({ languages, resolution }, wanted) {
 const sizeOf = async (path) => (await stat(path).catch(() => null))?.size ?? 0;
 export const reason = (err) => err.cause?.message ?? err.message;
 
-/** Downloads the approved movie requests of Seerr, a few at the same time. */
+const listTitle = ({ title, releaseDate }) => `${title} (${releaseDate?.slice(0, 4) || 'no date'})`;
+// Seerr gives a day; an episode without one may well be an old one.
+const isAired = ({ airDate }) => !airDate || new Date(airDate) <= new Date();
+
+/** Downloads the approved requests of Seerr, a few movies and episodes at the same time. */
 export class Downloader {
-  movies = new Map(); // Seerr's details by TMDB id
-  status = new Map(); // what to show for a movie, by TMDB id
+  titles = new Map(); // for the log, by key
+  status = new Map(); // what to show for a movie, season or episode, by key
   speeds = new Map(); // measured speeds by partial file name
   nextTry = new Map(); // by request id: a movie requested again starts at once
-  queue = []; // the requests waiting for a free place
-  running = new Map(); // the downloads by TMDB id
-  removed = new Set(); // TMDB ids removed in Seerr, which may still list their requests
+  queue = []; // the movies and episodes waiting for a free place
+  running = new Map(); // the downloads by key
+  picks = new Map(); // the torrent used last, by season: the next episodes are often in it too
+  seasonProfiles = new Map(); // what each season was requested with
+  removed = new Set(); // removed in Seerr, which may still list their requests
   outdated = false; // a choice was made since the queue was read
   wake = () => {};
 
@@ -67,19 +73,18 @@ export class Downloader {
     this.slowMs = slowMs;
     this.longS = longS;
     this.atOnce = atOnce;
-    this.incomplete = join(config.downloads.dir, '.incomplete');
+    this.seerr = new Seerr(config.downloads);
     this.choices = loadChoices(config.downloads.dir);
   }
 
   /** The requested movies with what is happening to them. */
   async list() {
-    const requests = await this.requests();
+    const movies = (await this.requests()).filter(({ key }) => !parseKey(key));
     return Promise.all(
-      requests.map(async ({ tmdbId }) => {
+      movies.map(async ({ key: tmdbId }) => {
         try {
-          const movie = await this.details(tmdbId);
-          const title = `${movie.title} (${movie.releaseDate?.slice(0, 4) || 'no date'})`;
-          const downloaded = await this.isDownloaded(movie);
+          const title = listTitle(await this.seerr.details(tmdbId));
+          const downloaded = await this.isDownloaded(tmdbId);
           return { tmdbId, title, downloaded, status: downloaded ? 'Downloaded' : await this.describe(tmdbId) };
         } catch (err) {
           return { tmdbId, title: `TMDB ${tmdbId}`, downloaded: false, status: reason(err) };
@@ -88,50 +93,122 @@ export class Downloader {
     );
   }
 
-  /** The torrents AIOStreams finds for a requested movie, with the speeds measured so far. */
-  async torrents(tmdbId) {
-    const found = await this.search(tmdbId);
+  /** The requested series with their requested seasons and every episode of those. */
+  async series() {
+    const byId = new Map();
+    for (const request of await this.requests()) {
+      const { tvdbId, season } = parseKey(request.key) ?? {};
+      if (!tvdbId) continue;
+      if (!byId.has(tvdbId)) {
+        const title = await this.seerr.details(request.key).then(listTitle, () => `TVDB ${tvdbId}`);
+        byId.set(tvdbId, { tvdbId, title, seasons: [] });
+      }
+      const entry = { season, episodes: [] };
+      byId.get(tvdbId).seasons.push(entry);
+      try {
+        entry.profile = await this.seerr.profile(request);
+        const episodes = await this.seerr.episodes(request.key);
+        entry.episodes = await Promise.all(
+          episodes.map(async (e) => {
+            const downloaded = await this.isDownloaded(e.key);
+            return { ...e, downloaded, status: downloaded ? 'Downloaded' : await this.describeEpisode(e) };
+          })
+        );
+      } catch (err) {
+        entry.error = reason(err);
+      }
+    }
+    return [...byId.values()];
+  }
+
+  describeEpisode(episode) {
+    if (this.choices.finished[episode.key]) return 'Deleted after the download';
+    return this.isDue(episode) ? this.describe(episode.key) : `Airs on ${episode.airDate}`;
+  }
+
+  isDue(episode) {
+    return isAired(episode) || episode.key in this.choices.manual;
+  }
+
+  /** The torrents AIOStreams finds for a movie or episode, with the speeds measured so far. */
+  async torrents(key) {
+    const found = await this.search(key);
     return found.map((c) => ({ ...c, speed: this.speeds.get(c.part) }));
   }
 
-  /** Downloads this torrent for a movie, whatever the preferences say; null goes back to automatic. */
-  choose(tmdbId, candidate) {
-    const manual = { ...this.choices.manual, [tmdbId]: candidate };
-    if (!candidate) delete manual[tmdbId];
-    this.save({ ...this.choices, manual });
-    this.running.get(tmdbId)?.changed.abort();
+  /**
+   * The torrent chosen by hand. One chosen for an episode is also for the later episodes of the
+   * season, up to the next choice; `from` tells which episode it comes from.
+   */
+  chosen(key) {
+    const { manual } = this.choices;
+    const { episode } = parseKey(key) ?? {};
+    for (let e = episode ?? 0; e >= 0; e--) {
+      const from = episode === undefined ? key : `${seasonOf(key)}e${e}`;
+      if (manual[from]) return { ...manual[from], from };
+    }
+    return undefined;
+  }
+
+  /** Downloads this torrent for a movie or episode, whatever the preferences say; null goes back to automatic. */
+  choose(key, candidate) {
+    const before = new Map([...this.running.keys()].map((k) => [k, this.chosen(k)?.part]));
+    const manual = { ...this.choices.manual, [key]: candidate };
+    const finished = { ...this.choices.finished };
+    if (candidate) delete finished[key];
+    else delete manual[key];
+    this.save({ ...this.choices, manual, finished });
+    this.picks.delete(seasonOf(key));
+    for (const [k, { changed }] of this.running) if (k === key || this.chosen(k)?.part !== before.get(k)) changed.abort();
     this.retry();
   }
 
   setPreferences({ language, resolution }) {
     if (language === this.choices.language && resolution === this.choices.resolution) return;
     this.save({ ...this.choices, language, resolution });
-    const { manual, profiles } = this.choices;
-    for (const [tmdbId, { changed }] of this.running) if (!manual[tmdbId] && !profiles[tmdbId]) changed.abort();
+    for (const [key, { changed }] of this.running) if (!this.chosen(key) && !this.profile(key)) changed.abort();
     this.retry();
   }
 
   /** The language and resolution a movie was requested with in Seerr. They go before the preferences. */
   setProfile(tmdbId, profile) {
-    this.removed.delete(tmdbId);
+    this.removed.delete(String(tmdbId));
     // Kept when the request is gone: Seerr sends the profile just before it lists the request.
     this.save({ ...this.choices, profiles: { ...this.choices.profiles, [tmdbId]: profile } });
     if (!this.choices.manual[tmdbId]) this.running.get(tmdbId)?.changed.abort();
     this.retry();
   }
 
-  wanted(tmdbId) {
-    return this.choices.profiles[tmdbId] ?? this.choices;
+  /** Seerr sends this series, just before or after it lists the request. */
+  requested(tvdbId) {
+    this.removed.delete(`tv${tvdbId}`);
+    this.retry();
   }
 
-  /** Deletes what was downloaded of a movie. */
-  async remove(tmdbId) {
-    const movie = await this.details(tmdbId);
-    this.removed.add(tmdbId);
-    this.running.get(tmdbId)?.changed.abort();
-    await mkdir(this.incomplete, { recursive: true });
-    await this.removePartials(await this.partials(tmdbId));
-    await rm(join(this.config.downloads.dir, movieName(movie)), { recursive: true, force: true });
+  profile(key) {
+    return parseKey(key) ? this.seasonProfiles.get(seasonOf(key)) : this.choices.profiles[key];
+  }
+
+  wanted(key) {
+    return this.profile(key) ?? this.choices;
+  }
+
+  /** Deletes what was downloaded of a movie, by its key, or of a whole series, by a key such as tv121361. */
+  async remove(key) {
+    const target = String(key);
+    const { dir, seriesDir } = this.config.downloads;
+    const tvdbId = /^tv(\d+)$/.exec(target)?.[1];
+    const folders = tvdbId ? (await readdir(seriesDir)).filter((f) => f.endsWith(seriesTag(tvdbId))) : [movieName(await this.seerr.details(key))];
+    this.removed.add(target);
+    for (const [k, { changed }] of this.running) if (seriesOf(k) === target) changed.abort();
+    if (tvdbId) {
+      const others = (choices) => Object.fromEntries(Object.entries(choices).filter(([k]) => seriesOf(k) !== target));
+      this.save({ ...this.choices, manual: others(this.choices.manual), finished: others(this.choices.finished) });
+      for (const season of this.picks.keys()) if (seriesOf(season) === target) this.picks.delete(season);
+    }
+    const root = tvdbId ? seriesDir : dir;
+    for (const part of await this.partialFiles(root)) if (seriesOf(part.split('-')[0]) === target) await rm(join(root, INCOMPLETE, part), { force: true });
+    for (const folder of folders) await rm(join(root, folder), { recursive: true, force: true });
   }
 
   save(choices) {
@@ -146,51 +223,65 @@ export class Downloader {
     this.wake();
   }
 
-  async describe(tmdbId) {
-    const { part, total, name, since, before } = this.running.get(tmdbId)?.download ?? {};
-    if (!part) return this.status.get(tmdbId) ?? 'Waiting';
+  async describe(key) {
+    const { part, total, name, since, before } = this.running.get(key)?.download ?? {};
+    if (!part) return this.status.get(key) ?? 'Waiting';
     const have = await sizeOf(part);
     const speed = (have - before) / Math.max((Date.now() - since) / 1000, 1);
     return `Downloading ${name}: ${Math.floor((have / total) * 100)} % of ${(total / 1e9).toFixed(1)} GB, ${(speed / 1e6).toFixed(1)} MB/s on average`;
   }
 
-  /** The approved movie requests that are not available yet, oldest first, each movie once. */
+  /** The requested movies and seasons that are not available yet. */
   async requests() {
-    const { seerrUrl, seerrApiKey } = this.config.downloads;
-    const url = `${seerrUrl}/api/v1/request?filter=processing&take=1000&sortDirection=asc`;
-    const { results } = await getJson('Seerr', url, { 'x-api-key': seerrApiKey });
-    const byMovie = new Map(results.filter((r) => r.type === 'movie').map((r) => [r.media.tmdbId, { id: r.id, tmdbId: r.media.tmdbId }]));
-    return [...byMovie.values()];
+    const { seriesDir } = this.config.downloads;
+    return (await this.seerr.requests()).filter(({ key }) => seriesDir || !parseKey(key));
   }
 
-  async details(tmdbId) {
-    const { seerrUrl, seerrApiKey } = this.config.downloads;
-    if (!this.movies.has(tmdbId)) {
-      this.movies.set(tmdbId, await getJson('Seerr', `${seerrUrl}/api/v1/movie/${tmdbId}`, { 'x-api-key': seerrApiKey }));
-    }
-    return this.movies.get(tmdbId);
-  }
-
-  async search(tmdbId) {
+  async search(key) {
     const { searchUrl, searchLogin } = this.config.downloads;
     const { publicUrl } = this.config;
-    const { imdbId } = await this.details(tmdbId);
+    const episode = parseKey(key);
+    const { imdbId } = await this.seerr.details(key);
     if (!isImdbId(imdbId)) throw new Error('no IMDb id yet');
-    const { data } = await getJson('AIOStreams', `${searchUrl}?type=movie&id=${imdbId}`, { authorization: searchLogin });
+    const query = episode ? `type=series&id=${imdbId}:${episode.season}:${episode.episode}` : `type=movie&id=${imdbId}`;
+    const { data } = await getJson('AIOStreams', `${searchUrl}?${query}`, { authorization: searchLogin });
     const byPart = new Map();
-    for (const { url: link, infoHash, fileIdx, sources, filename, size, seeders, parsedFile } of data.results) {
-      const url = link ?? toHttpStream({ infoHash, fileIdx, sources, behaviorHints: { filename } }, publicUrl)?.url;
+    for (const { url: link, infoHash, fileIdx, sources, filename, size, folderSize, seeders, parsedFile } of data.results) {
+      let url = link ?? toHttpStream({ infoHash, fileIdx, sources, behaviorHints: { filename } }, publicUrl)?.url;
       if (!url?.startsWith(`${publicUrl}/play/`)) continue;
-      const part = partName(tmdbId, url);
+      const part = partName(key, url);
       if (byPart.has(part)) continue;
       const hash = url.slice(`${publicUrl}/play/`.length).split('/')[0];
-      byPart.set(part, { url, part, hash, filename, size, seeders, languages: parsedFile?.languages ?? [], resolution: parsedFile?.resolution ?? null });
+      if (episode) url += `${url.includes('?') ? '&' : '?'}episode=${episode.season}x${episode.episode}`;
+      // An addon that knows no file gives the size of the whole pack.
+      const isPack = episode && !folderSize && parsedFile?.seasonPack && !parsedFile.episodes?.length;
+      byPart.set(part, { url, part, hash, filename, size: isPack ? null : size, seeders, languages: parsedFile?.languages ?? [], resolution: parsedFile?.resolution ?? null });
     }
     return [...byPart.values()];
   }
 
-  async isDownloaded(movie) {
-    return (await readdir(join(this.config.downloads.dir, movieName(movie))).catch(() => [])).length > 0;
+  rootOf(key) {
+    const { dir, seriesDir } = this.config.downloads;
+    return parseKey(key) ? seriesDir : dir;
+  }
+
+  incomplete(key) {
+    return join(this.rootOf(key), INCOMPLETE);
+  }
+
+  /** Where the finished file goes: its folder, and its name without the extension. */
+  async place(key) {
+    const title = await this.seerr.details(key);
+    const episode = parseKey(key);
+    if (!episode) return { folder: join(this.rootOf(key), movieName(title)), name: movieName(title) };
+    const folder = join(this.rootOf(key), `${withYear(title)}${seriesTag(episode.tvdbId)}`, seasonFolder(episode));
+    return { folder, name: `${safeName(title.title)} ${episodeCode(episode)}` };
+  }
+
+  async isDownloaded(key) {
+    const { folder, name } = await this.place(key);
+    const files = await readdir(folder).catch(() => []);
+    return parseKey(key) ? files.some((f) => f.startsWith(`${name}.`) && VIDEO.test(f)) : files.length > 0;
   }
 
   async watch() {
@@ -207,90 +298,137 @@ export class Downloader {
   async checkRequests() {
     this.outdated = false;
     const requests = await this.requests();
-    const wanted = new Set(requests.map((r) => String(r.tmdbId)));
-    await mkdir(this.incomplete, { recursive: true });
+    const wanted = new Set(requests.flatMap(({ key }) => [String(key), seriesOf(key)]));
+    const isWanted = (key) => wanted.has(seasonOf(key));
     // What is gone from the list was withdrawn.
-    for (const [tmdbId, { changed }] of this.running) if (!wanted.has(String(tmdbId))) changed.abort();
-    for (const f of await readdir(this.incomplete)) {
-      if (!wanted.has(f.split('-')[0])) await rm(join(this.incomplete, f), { force: true });
+    for (const [key, { changed }] of this.running) if (!isWanted(key)) changed.abort();
+    const { dir, seriesDir } = this.config.downloads;
+    for (const root of seriesDir ? [dir, seriesDir] : [dir]) {
+      for (const f of await this.partialFiles(root)) {
+        if (!isWanted(f.split('-')[0])) await rm(join(root, INCOMPLETE, f), { force: true });
+      }
     }
-    for (const tmdbId of this.removed) if (!wanted.has(String(tmdbId))) this.removed.delete(tmdbId);
-    const manual = Object.entries(this.choices.manual);
-    const kept = manual.filter(([tmdbId]) => wanted.has(tmdbId));
-    if (kept.length < manual.length) this.save({ ...this.choices, manual: Object.fromEntries(kept) });
+    for (const key of this.removed) if (!wanted.has(key)) this.removed.delete(key);
+    const kept = (choices) => Object.fromEntries(Object.entries(choices).filter(([key]) => isWanted(key)));
+    const [manual, finished] = [kept(this.choices.manual), kept(this.choices.finished)];
+    const gone = (name, left) => Object.keys(left).length < Object.keys(this.choices[name]).length;
+    if (gone('manual', manual) || gone('finished', finished)) this.save({ ...this.choices, manual, finished });
 
-    const byHand = ({ tmdbId }) => Number(tmdbId in this.choices.manual);
-    this.queue = requests.sort((a, b) => byHand(b) - byHand(a));
+    const movies = requests.filter(({ key }) => !parseKey(key));
+    const episodes = await this.episodes(requests.filter(({ key }) => parseKey(key)));
+    const byHand = ({ key }) => Number(key in this.choices.manual);
+    // Movies go first, or a long season would hold them up.
+    this.queue = [...movies, ...episodes].sort((a, b) => byHand(b) - byHand(a));
     this.startWaiting();
   }
 
+  /** The episodes of the requested seasons that can be downloaded by now. */
+  async episodes(seasons) {
+    const found = [];
+    for (const season of seasons) {
+      try {
+        this.seasonProfiles.set(season.key, await this.seerr.profile(season));
+        for (const e of await this.seerr.episodes(season.key)) {
+          if (this.isDue(e) && !this.choices.finished[e.key]) found.push({ id: `${season.id}/${e.key}`, key: e.key });
+        }
+      } catch (err) {
+        console.warn(`${season.key}: ${reason(err)}`); // the others go on, and the page shows it
+      }
+    }
+    return found;
+  }
+
   startWaiting() {
-    while (this.queue.length && this.running.size < this.atOnce) {
-      const { id, tmdbId } = this.queue.shift();
-      if (this.running.has(tmdbId) || this.nextTry.get(id) > Date.now() || this.removed.has(tmdbId)) continue;
-      this.run(id, tmdbId);
+    for (const item of [...this.queue]) {
+      if (this.running.size >= this.atOnce) return;
+      const { id, key } = item;
+      if (this.isChoosing(seasonOf(key))) continue;
+      this.queue = this.queue.filter((other) => other !== item);
+      if (this.running.has(key) || this.nextTry.get(id) > Date.now() || this.removed.has(seriesOf(key))) continue;
+      this.run(id, key);
     }
   }
 
-  async run(id, tmdbId) {
+  /** Whether an episode of this season is still looking for a torrent: the others can use the same one. */
+  isChoosing(season) {
+    return !this.picks.has(season) && [...this.running].some(([key, { download }]) => !download && parseKey(key) && seasonOf(key) === season);
+  }
+
+  async run(id, key) {
     const job = { changed: new AbortController() };
     const { signal } = job.changed;
-    this.running.set(tmdbId, job);
+    this.running.set(key, job);
     try {
-      await this.fetchMovie(tmdbId, job);
+      await this.fetchVideo(key, job);
       if (!signal.aborted) this.nextTry.set(id, Date.now() + RETRY_MS);
     } catch (err) {
       // Seerr or AIOStreams is down or still starting: the next poll tries again.
-      if (!signal.aborted) this.report(tmdbId, reason(err));
+      if (!signal.aborted) this.report(key, reason(err));
     }
-    this.running.delete(tmdbId);
+    this.running.delete(key);
     if (!signal.aborted) return this.startWaiting();
     this.outdated = true; // a new poll decides what takes its place
     this.wake();
   }
 
-  report(tmdbId, text) {
-    this.status.set(tmdbId, text);
-    console.log(`${this.movies.get(tmdbId)?.title ?? tmdbId}: ${text}`);
+  report(key, text) {
+    this.status.set(key, text);
+    console.log(`${this.titles.get(key) ?? key}: ${text}`);
   }
 
-  /** This movie's partial files, the one with the most data first. */
-  async partials(tmdbId) {
-    const names = (await readdir(this.incomplete)).filter((f) => f.startsWith(`${tmdbId}-`));
-    const sizes = await Promise.all(names.map(async (part) => ({ part, size: await sizeOf(join(this.incomplete, part)) })));
+  async partialFiles(root) {
+    return (await readdir(join(root, INCOMPLETE)).catch(() => [])).filter((f) => f.endsWith('.part'));
+  }
+
+  /** The partial files of a movie or episode, the one with the most data first. */
+  async partials(key) {
+    const names = (await this.partialFiles(this.rootOf(key))).filter((f) => f.startsWith(`${key}-`));
+    const sizes = await Promise.all(names.map(async (part) => ({ part, size: await sizeOf(join(this.incomplete(key), part)) })));
     return sizes.sort((a, b) => b.size - a.size).map(({ part }) => part);
   }
 
-  async removePartials(parts) {
-    for (const part of parts) await rm(join(this.incomplete, part), { force: true });
+  async removePartials(key, parts) {
+    for (const part of parts) await rm(join(this.incomplete(key), part), { force: true });
   }
 
-  async fetchMovie(tmdbId, job) {
+  async fetchVideo(key, job) {
     const changed = job.changed.signal;
-    const movie = await this.details(tmdbId);
-    if (!isImdbId(movie.imdbId)) {
-      this.report(tmdbId, 'No IMDb id yet, next try in an hour');
-      this.movies.delete(tmdbId); // it may have one by then
+    const episode = parseKey(key);
+    const { title, imdbId } = await this.seerr.details(key);
+    this.titles.set(key, episode ? `${title} ${episodeCode(episode)}` : title);
+    if (!isImdbId(imdbId)) {
+      this.report(key, 'No IMDb id yet, next try in an hour');
+      this.seerr.forget(key); // it may have one by then
       return;
     }
-    if (await this.isDownloaded(movie)) return;
+    if (await this.isDownloaded(key)) return;
+    await mkdir(this.incomplete(key), { recursive: true });
 
-    const manual = this.choices.manual[tmdbId];
-    const pool = manual ? [manual] : await this.automatic(tmdbId);
+    let manual = this.chosen(key);
+    // Another episode's choice: the same torrent, if it has this one too.
+    if (manual && manual.from !== key) manual = (await this.search(key)).find((c) => c.hash === manual.hash);
+    const pool = manual ? [manual] : await this.automatic(key);
     if (!pool.length) return;
-    const { language, resolution } = this.wanted(tmdbId);
+    const { language, resolution } = this.wanted(key);
     const bySpeed = !manual && Boolean(language || resolution);
     if (bySpeed) for (const { part } of pool) this.speeds.delete(part);
     let queue = bySpeed ? [] : pool;
-    if (manual) await this.removePartials((await this.partials(tmdbId)).filter((part) => part !== manual.part));
+    if (manual) await this.removePartials(key, (await this.partials(key)).filter((part) => part !== manual.part));
+    const pick = this.picks.get(seasonOf(key));
+    const same = !manual && pick && pool.find((c) => c.hash === pick.hash);
+    // The torrent of the last episode needs no test, unless this episode was started with another one.
+    if (same && (same === pool[0] || !(await this.partials(key)).includes(pool[0].part))) {
+      if (bySpeed) this.speeds.set(same.part, pick.speed);
+      queue = [{ ...same, speed: pick.speed, reused: true }, ...queue.filter((c) => c !== same)];
+    }
 
     let failure;
     for (;;) {
-      if (!queue.length && bySpeed) queue = await this.rank(this.untested(pool), changed, (n) => this.report(tmdbId, `Testing the speed of torrent ${n} of ${pool.length}`));
+      if (!queue.length && bySpeed) queue = await this.rank(key, this.untested(pool), changed, (n) => this.report(key, `Testing the speed of torrent ${n} of ${pool.length}`));
       if (!queue.length) break;
       const [candidate, ...others] = queue;
       try {
-        const faster = await this.download(tmdbId, candidate, pool, job);
+        const faster = await this.download(key, candidate, pool, job);
         if (faster) {
           queue = [...faster, candidate, ...others.filter((c) => !faster.some((f) => f.part === c.part))];
           continue;
@@ -298,40 +436,47 @@ export class Downloader {
       } catch (err) {
         changed.throwIfAborted();
         failure = `${candidate.filename ?? candidate.hash}: ${reason(err)}`;
-        console.warn(`${movie.title}: ${failure}`);
+        console.warn(`${this.titles.get(key)}: ${failure}`);
         // Keep only the one with the most data, so failed torrents don't pile up on the disk.
-        await this.removePartials((await this.partials(tmdbId)).slice(1));
+        await this.removePartials(key, (await this.partials(key)).slice(1));
         queue = others;
         continue;
       } finally {
         job.download = null;
       }
-      const name = movieName(movie);
-      const { dir } = this.config.downloads;
-      const extension = /\.(mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mpg|wmv)$/i.exec(candidate.filename ?? '')?.[0] ?? '.mkv';
-      await mkdir(join(dir, name), { recursive: true });
-      await rename(join(this.incomplete, candidate.part), join(dir, name, `${name}${extension}`));
-      await this.removePartials(await this.partials(tmdbId));
-      return this.report(tmdbId, 'Downloaded');
+      const { folder, name } = await this.place(key);
+      changed.throwIfAborted(); // removed just now
+      const extension = VIDEO.exec(candidate.filename ?? '')?.[0] ?? '.mkv';
+      await mkdir(folder, { recursive: true });
+      await rename(join(this.incomplete(key), candidate.part), join(folder, `${name}${extension}`));
+      await this.removePartials(key, await this.partials(key));
+      // A season stays requested until it is complete, and a watched episode may be deleted before that.
+      if (episode) this.save({ ...this.choices, finished: { ...this.choices.finished, [key]: true } });
+      return this.report(key, 'Downloaded');
     }
-    this.report(tmdbId, failure ? `Nothing downloaded, next try in an hour. ${failure}` : `None of the ${pool.length} matching torrents works, next try in an hour`);
+    this.report(key, failure ? `Nothing downloaded, next try in an hour. ${failure}` : `None of the ${pool.length} matching torrents works, next try in an hour`);
+  }
+
+  limit(key) {
+    const { maxBytes, maxEpisodeBytes } = this.config.downloads;
+    return parseKey(key) ? { bytes: maxEpisodeBytes, setting: 'MAX_EPISODE_GB' } : { bytes: maxBytes, setting: 'MAX_MOVIE_GB' };
   }
 
   /** The torrents to try without a manual choice: those that match, started ones first. */
-  async automatic(tmdbId) {
-    const { maxBytes } = this.config.downloads;
-    const preferences = this.wanted(tmdbId);
+  async automatic(key) {
+    const { bytes } = this.limit(key);
+    const preferences = this.wanted(key);
     const { language, resolution } = preferences;
-    const found = await this.search(tmdbId);
+    const found = await this.search(key);
     const wanted = found.filter((c) => matches(c, preferences));
     // A partial file that is not in the results stays: an addon may have failed to answer.
-    await this.removePartials(found.filter((c) => !wanted.includes(c)).map((c) => c.part));
-    const pool = wanted.filter((c) => !(c.size > maxBytes));
+    await this.removePartials(key, found.filter((c) => !wanted.includes(c)).map((c) => c.part));
+    const pool = wanted.filter((c) => !(c.size > bytes));
     if (!pool.length) {
       const kind = [language, resolution].filter(Boolean).join(', ');
-      this.report(tmdbId, `No torrent${kind && ` in ${kind}`} up to ${maxBytes / 1e9} GB, next try in an hour`);
+      this.report(key, `No torrent${kind && ` in ${kind}`} up to ${bytes / 1e9} GB, next try in an hour`);
     }
-    const started = (await this.partials(tmdbId)).flatMap((part) => pool.filter((c) => c.part === part));
+    const started = (await this.partials(key)).flatMap((part) => pool.filter((c) => c.part === part));
     return [...started, ...pool.filter((c) => !started.includes(c))];
   }
 
@@ -339,9 +484,9 @@ export class Downloader {
     return pool.filter((c) => !this.speeds.has(c.part));
   }
 
-  async rank(candidates, signal, onTest = () => {}) {
+  async rank(key, candidates, signal, onTest = () => {}) {
     let n = 0;
-    const withSize = await Promise.all(candidates.map(async (c) => ({ ...c, have: await sizeOf(join(this.incomplete, c.part)) })));
+    const withSize = await Promise.all(candidates.map(async (c) => ({ ...c, have: await sizeOf(join(this.incomplete(key), c.part)) })));
     return rankBySpeed(withSize, async (candidate, late) => {
       onTest(++n);
       const result = await measureSpeed(candidate, this.config.torrServerUrl, { ...this.test, signal: AbortSignal.any([signal, late]) });
@@ -350,16 +495,17 @@ export class Downloader {
     });
   }
 
-  /** The bytes the running downloads still need on the disk. */
-  stillToWrite() {
+  /** The bytes the running downloads still need on a disk. */
+  stillToWrite(disk) {
     const left = ({ part, total }) => total - (statSync(part, { throwIfNoEntry: false })?.size ?? 0);
-    return [...this.running.values()].reduce((sum, { download }) => sum + (download ? left(download) : 0), 0);
+    return [...this.running.values()].reduce((sum, { download }) => sum + (download?.disk === disk ? left(download) : 0), 0);
   }
 
   /** Completes the partial file of a torrent. Gives other torrents instead when they are faster by now. */
-  async download(tmdbId, candidate, pool, job) {
-    const { maxBytes, minFreeBytes } = this.config.downloads;
-    const part = join(this.incomplete, candidate.part);
+  async download(key, candidate, pool, job) {
+    const { minFreeBytes } = this.config.downloads;
+    const { bytes, setting } = this.limit(key);
+    const part = join(this.incomplete(key), candidate.part);
     const have = await sizeOf(part);
     // One byte back, so a file that is already complete is still a valid range.
     const start = Math.max(have - 1, 0);
@@ -368,14 +514,19 @@ export class Downloader {
     let faster;
     try {
       const total = videoSize(res);
-      if (total > maxBytes) throw new Error('larger than MAX_MOVIE_GB');
+      if (total > bytes) throw new Error(`larger than ${setting}`);
       // Nothing awaits from here until job.download is set, or two downloads could take the same space.
-      const { bavail, bsize } = statfsSync(this.incomplete);
-      if (bavail * bsize - this.stillToWrite() - (total - start) < minFreeBytes) throw new Error('would leave less than MIN_FREE_GB on the disk');
-      this.report(tmdbId, `Downloading ${candidate.filename ?? candidate.hash}`);
-      job.download = { part, total, name: candidate.filename ?? candidate.hash, since: Date.now(), before: have };
+      const { bavail, bsize } = statfsSync(this.incomplete(key));
+      const disk = statSync(this.incomplete(key)).dev;
+      if (bavail * bsize - this.stillToWrite(disk) - (total - start) < minFreeBytes) throw new Error('would leave less than MIN_FREE_GB on the disk');
+      this.report(key, `Downloading ${candidate.filename ?? candidate.hash}`);
+      job.download = { part, disk, total, name: candidate.filename ?? candidate.hash, since: Date.now(), before: have };
+      if (parseKey(key)) {
+        this.picks.set(seasonOf(key), { hash: candidate.hash, speed: candidate.speed });
+        this.startWaiting();
+      }
       if (candidate.speed) {
-        this.findFaster({ ...candidate, total }, pool, job, stop.signal).then(
+        this.findFaster(key, { ...candidate, total }, pool, job, stop.signal).then(
           (found) => {
             faster = found;
             stop.abort();
@@ -395,8 +546,8 @@ export class Downloader {
   }
 
   /** Waits until another torrent would finish sooner than this download; gives those, fastest first. */
-  async findFaster(candidate, pool, job, signal) {
-    const part = join(this.incomplete, candidate.part);
+  async findFaster(key, candidate, pool, job, signal) {
+    const part = join(this.incomplete(key), candidate.part);
     const [since, had] = [Date.now(), await sizeOf(part)];
     const left = async () => {
       const have = await sizeOf(part);
@@ -404,8 +555,8 @@ export class Downloader {
       const average = ((have - had) * 1000) / (Date.now() - since || 1);
       return secondsLeft({ ...candidate, have, speed: Math.max(candidate.speed, average) });
     };
-    while (this.untested(pool).length && (await left()) > this.longS) {
-      const found = await this.rank(this.untested(pool), signal);
+    while (!candidate.reused && this.untested(pool).length && (await left()) > this.longS) {
+      const found = await this.rank(key, this.untested(pool), signal);
       if (found.length && secondsLeft(found[0]) < (await left())) return found;
     }
     for (let before = await sizeOf(part); ; ) {
@@ -417,7 +568,7 @@ export class Downloader {
       if (speed * this.running.size >= candidate.speed / 4 || Date.now() < job.retestAt) continue;
       job.retestAt = Date.now() + RETEST_MS;
       console.log(`${candidate.filename ?? candidate.hash} became slow, testing the other torrents`);
-      const others = await this.rank(pool.filter((c) => c.part !== candidate.part), signal);
+      const others = await this.rank(key, pool.filter((c) => c.part !== candidate.part), signal);
       if (others.length && secondsLeft(others[0]) < secondsLeft({ ...candidate, have, speed })) return others;
     }
   }

@@ -10,14 +10,14 @@ createBridge(config).listen(config.port, config.host, () => {
 });
 
 function startDownloads(config) {
-  const { dir, pagePort, pagePassword } = config.downloads;
+  const { dir, seriesDir, pagePort, pagePassword } = config.downloads;
   let downloader;
   try {
     downloader = new Downloader(config);
   } catch (err) {
     return console.error(`Downloads are off: ${err.message}`); // streaming still works
   }
-  console.log(`Downloading requested movies to ${dir}`);
+  console.log(`Downloading requested movies to ${dir}${seriesDir ? ` and series to ${seriesDir}` : ''}`);
   downloader.watch();
   if (!pagePassword) return console.log('The page to choose torrents is off: PAGE_PASSWORD is not set');
   createPage(config, downloader)

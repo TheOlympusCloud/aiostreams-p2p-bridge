@@ -2,21 +2,30 @@ import { profileOf, profiles } from './choices.js';
 
 const isId = (n) => Number.isInteger(n) && n > 0;
 
-/**
- * The calls Seerr makes to a Radarr server, so its request window offers languages and resolutions.
- * Gives [status, body]. GET /movie is missing on purpose: Seerr's scan declines requests that the
- * list leaves out, and stops without it.
- */
-export async function answerRadarr(method, path, term, body, { dir, profileLanguages }, downloader) {
+/** What Seerr asks when a server is added, the same for Radarr and Sonarr. */
+export function answerSetup(method, path, { version, urlBase, dir, profileLanguages }) {
   switch (`${method} ${path}`) {
     case 'GET /system/status':
-      return [200, { version: '5.0.0', urlBase: '' }];
+      return [200, { version, urlBase }];
     case 'GET /qualityProfile':
       return [200, profiles(profileLanguages)];
     case 'GET /rootfolder':
       return [200, [{ id: 1, path: dir }]];
     case 'GET /tag':
       return [200, []];
+  }
+  return null;
+}
+
+/**
+ * The calls Seerr makes to a Radarr server, so its request window offers languages and resolutions.
+ * Gives [status, body]. GET /movie is missing on purpose: Seerr's scan declines requests that the
+ * list leaves out, and stops without it.
+ */
+export async function answerRadarr(method, path, term, body, { dir, profileLanguages }, downloader) {
+  const setup = answerSetup(method, path, { version: '5.0.0', urlBase: '', dir, profileLanguages });
+  if (setup) return setup;
+  switch (`${method} ${path}`) {
     case 'GET /movie/lookup': {
       const tmdbId = Number(/^tmdb:(\d+)$/.exec(term)?.[1]);
       // Seerr only sends the profile of a movie that is not monitored yet.

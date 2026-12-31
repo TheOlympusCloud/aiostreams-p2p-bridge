@@ -114,16 +114,23 @@ if ! grep -q '^PROFILE_LANGUAGES=' "$ENV_FILE"; then
 PROFILE_LANGUAGES=Spanish,Latino,English
 EOF
 fi
+if ! grep -q '^SERIES_DIR=' "$ENV_FILE"; then
+  cat >>"$ENV_FILE" <<'EOF'
+
+# Where the series requested in Seerr go. Empty ignores series. Larger episodes are skipped.
+SERIES_DIR=/var/lib/aiostreams-p2p-series
+MAX_EPISODE_GB=20
+EOF
+fi
 # It holds the Seerr API key and the AIOStreams URL with its password; systemd reads it as root.
 chmod 600 "$ENV_FILE"
 
-download_dir="$(setting DOWNLOAD_DIR)"
-if [ -n "$download_dir" ] && [ ! -d "$download_dir" ]; then
-  # Files in it get Jellyfin's group, so a movie can be deleted from Jellyfin.
-  group="$SERVICE_USER"
-  if getent group jellyfin >/dev/null; then group=jellyfin; fi
-  install -d -o "$SERVICE_USER" -g "$group" -m 2775 "$download_dir"
-fi
+# Files in these folders get Jellyfin's group, so movies and episodes can be deleted from Jellyfin.
+group="$SERVICE_USER"
+if getent group jellyfin >/dev/null; then group=jellyfin; fi
+for dir in "$(setting DOWNLOAD_DIR)" "$(setting SERIES_DIR)"; do
+  if [ -n "$dir" ] && [ ! -d "$dir" ]; then install -d -o "$SERVICE_USER" -g "$group" -m 2775 "$dir"; fi
+done
 
 cat >"$UNIT_DIR/aiostreams-p2p-torrserver.service" <<EOF
 [Unit]
@@ -166,7 +173,7 @@ systemctl restart aiostreams-p2p-torrserver aiostreams-p2p-bridge
 sleep 2
 if systemctl is-active --quiet aiostreams-p2p-bridge; then
   echo "Done. In AIOStreams, add $(setting PUBLIC_URL)/manifest.json as a custom addon."
-  echo "Downloads of requested movies start once SEERR_URL, SEERR_API_KEY and AIOSTREAMS_URL are set in $ENV_FILE."
+  echo "Downloads of requested movies and series start once SEERR_URL, SEERR_API_KEY and AIOSTREAMS_URL are set in $ENV_FILE."
   echo "Then choose torrents on http://<this machine's IP>:$(setting PAGE_PORT) with the password $(setting PAGE_PASSWORD)"
 else
   echo "The bridge did not start; see: journalctl -u aiostreams-p2p-bridge -n 50" >&2

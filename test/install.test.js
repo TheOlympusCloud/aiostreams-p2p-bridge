@@ -59,6 +59,7 @@ test('install.sh installs the bridge and both services, listening on localhost o
   assert.match(settings, /^PAGE_PORT=8098$/m);
   assert.match(settings, /^PAGE_PASSWORD=[0-9a-f]{24}$/m);
   assert.match(settings, /^PROFILE_LANGUAGES=Spanish,Latino,English$/m);
+  assert.match(settings, /^MAX_EPISODE_GB=20$/m);
   assert.equal(statSync(join(dir, 'bridge.env')).mode & 0o777, 0o600);
 
   const ts = read('aiostreams-p2p-torrserver.service');
@@ -72,6 +73,7 @@ test('install.sh installs the bridge and both services, listening on localhost o
   const calls = read('calls');
   assert.match(calls, /^useradd --system .*aiostreams-p2p$/m);
   assert.match(calls, /^install -d -o aiostreams-p2p -g jellyfin -m 2775 \/var\/lib\/aiostreams-p2p-movies$/m);
+  assert.match(calls, /^install -d -o aiostreams-p2p -g jellyfin -m 2775 \/var\/lib\/aiostreams-p2p-series$/m);
   assert.match(calls, /^systemctl enable aiostreams-p2p-torrserver aiostreams-p2p-bridge$/m);
   assert.match(calls, /^systemctl restart aiostreams-p2p-torrserver aiostreams-p2p-bridge$/m);
 });
@@ -85,6 +87,7 @@ test('install.sh run again updates the code and keeps the settings', () => {
   const settings = read('bridge.env');
   assert.match(settings, /^UPSTREAM_ADDONS=https:\/\/mine\.example\/manifest\.json\n/);
   assert.match(settings, /^DOWNLOAD_DIR=/m, 'settings added since are appended');
+  assert.match(settings, /^SERIES_DIR=\/var\/lib\/aiostreams-p2p-series$/m);
   run();
   assert.equal(read('bridge.env'), settings);
   assert.ok(!existsSync(join(app, 'src', 'stale.js')), 'old sources are replaced, not merged');
