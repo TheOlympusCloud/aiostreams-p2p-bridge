@@ -61,17 +61,21 @@ function readDownloads(env, positive) {
     if (!env[name]) throw new Error(`${name} is not set: downloading requests needs ${required.join(', ')} and DOWNLOAD_DIR`);
   }
   const seerrUrl = env.SEERR_URL.replace(/\/+$/, '');
-  const aiostreamsUrl = addonBase(env.AIOSTREAMS_URL);
-  // Without the value: the AIOStreams URL carries its password.
+  // The search API takes the user and the password that are in the manifest URL.
+  const [, aiostreams, user, password] = /^(https?:\/\/.+)\/stremio\/([0-9a-f-]{36})\/([^/]+)$/i.exec(addonBase(env.AIOSTREAMS_URL)) ?? [];
   if (!/^https?:\/\/[^/]/.test(seerrUrl)) throw new Error('SEERR_URL is not an http(s) URL');
-  if (!/^https?:\/\/[^/]/.test(aiostreamsUrl)) throw new Error('AIOSTREAMS_URL is not an http(s) URL');
+  // Without the value: it carries the password.
+  if (!password) throw new Error('AIOSTREAMS_URL is not the manifest URL of a saved AIOStreams configuration (http://…/stremio/<id>/<password>/manifest.json)');
   return {
     seerrUrl,
     seerrApiKey: env.SEERR_API_KEY,
-    aiostreamsUrl,
+    searchUrl: `${aiostreams}/api/v1/search`,
+    searchLogin: `Basic ${Buffer.from(`${user}:${decodeURIComponent(password)}`).toString('base64')}`,
     dir: env.DOWNLOAD_DIR,
-    maxBytes: positive('MAX_MOVIE_GB', 15) * 1e9,
+    maxBytes: positive('MAX_MOVIE_GB', 120) * 1e9,
     minFreeBytes: positive('MIN_FREE_GB', 20) * 1e9,
+    pagePort: positive('PAGE_PORT', 8098),
+    pagePassword: env.PAGE_PASSWORD,
   };
 }
 
