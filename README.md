@@ -160,8 +160,9 @@ no Radarr and no other torrent client: TorrServer does the download.
 
 The bridge looks for approved requests every minute and downloads one movie at a time. A movie
 appears in Jellyfin only when it is complete, and Seerr marks it available after its next Jellyfin
-scan. An interrupted download continues where it stopped. When no torrent works, the bridge searches
-again every hour.
+scan. An interrupted download continues where it stopped. When a torrent stalls, its partial file
+is kept until another torrent has more data, so one movie can briefly take the space of two. When no
+torrent works, the bridge searches again every hour.
 
 | Setting | Default | |
 |---|---|---|

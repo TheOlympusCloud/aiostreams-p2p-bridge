@@ -1,31 +1,34 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readConfig } from '../src/bridge.js';
-import { checkRequests, movieName, toCandidates } from '../src/downloads.js';
+import { checkRequests, movieName, partName, toCandidates } from '../src/downloads.js';
 
 const GOOD = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
 const BAD = 'd'.repeat(40);
 const NAME = 'Sintel (2010) [imdbid-tt1727587]';
 const VIDEO = Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 251));
+const VIDEO2 = Buffer.alloc(4096, 255);
 const REQUEST = { id: 7, type: 'movie', media: { tmdbId: 45745 } };
 
 // One server plays Seerr, AIOStreams and the bridge's own /play.
-let server, url, config, requests, streams, ranges, contentType, cutAt;
+let server, url, config, requests, streams, ranges, contentType, cutAt, noData;
 
 const play = (hash, extra = {}) => ({ url: `${url}/play/${hash}/0/Sintel.mp4`, behaviorHints: { filename: 'Sintel.mp4', ...extra } });
 const file = () => join(config.downloads.dir, NAME, `${NAME}.mp4`);
 const partial = (name) => join(config.downloads.dir, '.incomplete', name);
+const partOf = (stream) => partName(45745, stream.url);
 
 beforeEach(async () => {
   requests = [REQUEST];
   ranges = [];
   contentType = 'video/mp4';
   cutAt = null;
+  noData = null;
   server = http.createServer((req, res) => {
     const json = (body) => res.end(JSON.stringify(body));
     if (req.url.startsWith('/api/')) {
@@ -34,7 +37,7 @@ beforeEach(async () => {
       if (req.url === '/api/v1/movie/45745') return json({ title: 'Sintel', releaseDate: '2010-09-27', imdbId: 'tt1727587' });
     }
     if (req.url === '/user/stream/movie/tt1727587.json') return json({ streams });
-    const hash = /^\/play\/([0-9a-f]{40})\//.exec(req.url)?.[1];
+    const [, hash, fileIdx] = /^\/play\/([0-9a-f]{40})\/(\d+)\//.exec(req.url) ?? [];
     if (!hash || hash === BAD) return res.writeHead(504).end();
     ranges.push([hash, req.headers.range]);
     const start = Number(/bytes=(\d+)-/.exec(req.headers.range)[1]);
@@ -43,8 +46,13 @@ beforeEach(async () => {
       'content-length': VIDEO.length - start,
       'content-range': `bytes ${start}-${VIDEO.length - 1}/${VIDEO.length}`,
     });
-    if (cutAt) return res.write(VIDEO.subarray(start, cutAt), () => setTimeout(() => res.destroy(), 50));
-    res.end(VIDEO.subarray(start));
+    const video = fileIdx === '0' ? VIDEO : VIDEO2;
+    if (hash === noData) {
+      res.flushHeaders();
+      return setTimeout(() => res.destroy(), 50);
+    }
+    if (cutAt) return res.write(video.subarray(start, cutAt), () => setTimeout(() => res.destroy(), 50));
+    res.end(video.subarray(start));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   url = `http://127.0.0.1:${server.address().port}`;
@@ -120,9 +128,33 @@ test('an interrupted download is not shown to Jellyfin and continues where it st
   assert.deepEqual(readFileSync(file()), VIDEO);
 });
 
+test('a partial file is not continued with another file of the same torrent', async () => {
+  cutAt = 1000;
+  await checkRequests(config, new Map());
+  cutAt = null;
+  streams = [{ url: `${url}/play/${GOOD}/1/Sintel.4K.mp4`, behaviorHints: { filename: 'Sintel.4K.mp4' } }];
+  await checkRequests(config, new Map());
+  assert.deepEqual(readFileSync(file()), VIDEO2);
+});
+
+test('a stalled download survives another torrent that sends less, and is continued first', async () => {
+  cutAt = 3600;
+  noData = OTHER;
+  streams = [play(GOOD), play(OTHER)];
+  await checkRequests(config, new Map());
+  assert.deepEqual(ranges.map(([hash]) => hash), [GOOD, OTHER]);
+  assert.deepEqual(readdirSync(partial('')), [partOf(play(GOOD))]);
+  assert.equal(statSync(partial(partOf(play(GOOD)))).size, 3600);
+  cutAt = null;
+  streams = [play(OTHER), play(GOOD)];
+  await checkRequests(config, new Map());
+  assert.deepEqual(ranges.at(-1), [GOOD, 'bytes=3599-']);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
 test('a complete partial file is finished without starting over', async () => {
   mkdirSync(partial(''), { recursive: true });
-  writeFileSync(partial(`45745-${GOOD}.part`), VIDEO);
+  writeFileSync(partial(partOf(play(GOOD))), VIDEO);
   await checkRequests(config, new Map());
   assert.deepEqual(ranges, [[GOOD, `bytes=${VIDEO.length - 1}-`]]);
   assert.deepEqual(readFileSync(file()), VIDEO);
@@ -130,7 +162,7 @@ test('a complete partial file is finished without starting over', async () => {
 
 test('partial files of another torrent or a withdrawn request are removed', async () => {
   mkdirSync(partial(''), { recursive: true });
-  writeFileSync(partial(`45745-${BAD}.part`), 'x');
+  writeFileSync(partial(partOf(play(BAD))), 'x');
   writeFileSync(partial(`99-${GOOD}.part`), 'x');
   await checkRequests(config, new Map());
   assert.deepEqual(readdirSync(partial('')), []);
@@ -168,8 +200,8 @@ test('a failing AIOStreams is asked again at the next poll', async () => {
 
 test('a refusing Seerr changes nothing on the disk', async () => {
   mkdirSync(partial(''), { recursive: true });
-  writeFileSync(partial(`45745-${GOOD}.part`), 'x');
+  writeFileSync(partial(partOf(play(GOOD))), 'x');
   config.downloads.seerrApiKey = 'wrong';
   await assert.rejects(checkRequests(config, new Map()), /Seerr: HTTP 403/);
-  assert.deepEqual(readdirSync(partial('')), [`45745-${GOOD}.part`]);
+  assert.deepEqual(readdirSync(partial('')), [partOf(play(GOOD))]);
 });
