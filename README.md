@@ -170,8 +170,9 @@ Open `http://<server IP>:8098`. The browser asks for a user name (anything) and 
   have both, tests the four with the most seeders at the same time for 10 seconds (at most about 100 MB
   each), and downloads the fastest. If that would take more than half an hour, it tests the others
   meanwhile and switches when one would finish sooner. When a download drops under a quarter of its
-  measured speed for 10 minutes, it tests again. If no torrent matches, it downloads nothing and the
-  page says so. With "Any" for both, it takes AIOStreams' order without a test.
+  measured speed for 10 minutes (less when it shares the line with others), it tests again. If no torrent
+  matches, it downloads nothing and the page says so. With "Any" for both, it takes AIOStreams' order
+  without a test.
 - **By hand:** open a movie and press **Download this** next to a torrent. That stops a running download
   of the movie, removes its partial file and goes before other waiting movies. The bridge never swaps a
   torrent you chose; **Back to automatic** undoes it.
@@ -205,17 +206,18 @@ torrent with that language and resolution, whatever the page's own setting says.
 
 #### How it works
 
-The bridge looks for approved requests every minute and downloads one movie at a time. A movie
-appears in Jellyfin only when it is complete, and Seerr marks it available after its next Jellyfin
-scan. An interrupted download continues where it stopped. When a torrent stalls, its partial file
-is kept until another torrent has more data, so one movie can briefly take the space of two. When no
-torrent works, the bridge searches again every hour.
+The bridge looks for approved requests every minute and downloads up to four movies at the same time.
+The others wait, and a movie with a torrent chosen by hand goes first. A movie appears in Jellyfin
+only when it is complete, and Seerr marks it available after its next Jellyfin scan. Deleting a
+request in Seerr stops its download. An interrupted download continues where it stopped. When a
+torrent stalls, its partial file is kept until another torrent has more data, so one movie can briefly
+take the space of two. When no torrent works, the bridge searches again every hour.
 
 | Setting | Default | |
 |---|---|---|
 | `DOWNLOAD_DIR` | `/var/lib/aiostreams-p2p-movies` | For another disk, change it and run the install command again, which creates the folder. A folder that already exists must be writable by the `aiostreams-p2p` user. |
 | `MAX_MOVIE_GB` | `120` | Larger torrents are skipped. |
-| `MIN_FREE_GB` | `20` | A download that would leave less free space than this doesn't start. |
+| `MIN_FREE_GB` | `20` | A download that would leave less free space than this doesn't start. What the running downloads still need counts as taken. |
 | `PAGE_PORT` | `8098` | The port of the page. With Docker, change it in `docker-compose.yml` instead. |
 | `PAGE_PASSWORD` | random | Without a password the page and the profiles in Seerr are off. |
 | `PROFILE_LANGUAGES` | `Spanish,Latino,English` | The languages Seerr offers. |
@@ -230,7 +232,7 @@ The bridge applies these to TorrServer every time it starts, from `/etc/aiostrea
 
 | Setting | Default | Recommendation |
 |---|---|---|
-| `CACHE_SIZE_MB` | `256` | RAM cache per playing torrent. 256 for 1080p; 512–1024 for 4K remuxes if the server has the RAM. |
+| `CACHE_SIZE_MB` | `256` | RAM cache per torrent that is playing or downloading. 256 for 1080p; 512–1024 for 4K remuxes if the server has the RAM. |
 | `CONNECTIONS_LIMIT` | `50` | Peer connections per torrent. Raise to 100 for 4K or slow swarms; lower to 25 on a weak upload line. |
 | `DISCONNECT_TIMEOUT` | `60` | Seconds a torrent stays connected after the last reader leaves. Covers Jellyfin's probe-then-play gap and short pauses; 120–300 keeps long pauses warm at the cost of staying in the swarm longer. |
 
@@ -270,8 +272,8 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
   fewer peers.
 - **Season packs.** The bridge picks the file by the name the addon gives. Without a name it uses the
   addon's file index, which matches for the usual (sorted) torrents, and otherwise the largest file.
-- **Slow downloads hold up the queue.** The next movie waits for the current one. A torrent you chose by
-  hand, or one taken in AIOStreams' order, is given up only after 5 minutes without data.
+- **Slow downloads can hold up the queue.** With four running, the next movie waits. A torrent
+  you chose by hand, or one taken in AIOStreams' order, is given up only after 5 minutes without data.
 - **Languages come from the torrent's name.** Many English releases don't state a language. They don't
   match "English", but you can choose them by hand.
 - **The speed test is a snapshot.** A download starts after 10 to 20 seconds of testing when one of the
