@@ -282,7 +282,7 @@ test('a movie chosen by hand goes before older requests', async () => {
   const d = downloader();
   d.choose(45745, (await d.torrents(45745))[0]);
   const order = [];
-  d.fetchMovie = async (tmdbId) => order.push(tmdbId);
+  d.fetchVideo = async (tmdbId) => order.push(tmdbId);
   await check(d);
   assert.deepEqual(order, [45745, 404]);
 });
@@ -292,7 +292,7 @@ test('a choice made during another download comes before the other waiting reque
   requests = [movie(1), movie(2), movie(3)];
   const d = new Downloader(config, { ...quick, atOnce: 1 });
   const order = [];
-  d.fetchMovie = async (tmdbId) => {
+  d.fetchVideo = async (tmdbId) => {
     order.push(tmdbId);
     if (order.length === 1) d.choose(3, { part: '3-x.part' });
   };
@@ -652,7 +652,7 @@ test('the torrent chosen by hand gets the next free place', async () => {
   const d = new Downloader(config, { ...quick, atOnce: 1 });
   let finish;
   const order = [];
-  d.fetchMovie = (tmdbId) => {
+  d.fetchVideo = (tmdbId) => {
     order.push(tmdbId);
     return new Promise((resolve) => (finish = resolve));
   };

@@ -16,8 +16,8 @@ Jellyfin + Gelato ──▶ AIOStreams ──▶ P2P bridge ──▶ Torrentio 
 
 Clients never see these links: Gelato always streams through the Jellyfin server.
 
-It can also download the movies you request in Jellyseerr, so they play from disk: see
-[Download requested movies](#5-download-requested-movies-optional).
+It can also download the movies and series you request in Seerr, so they play from disk: see
+[Download requested movies and series](#5-download-requested-movies-and-series-optional).
 
 ## Deploy (about 15 minutes)
 
@@ -57,7 +57,7 @@ curl http://127.0.0.1:8099/stream/movie/tt1727587.json   # streams with "url": "
 - **Uninstall:**
   ```sh
   systemctl disable --now aiostreams-p2p-bridge aiostreams-p2p-torrserver
-  # Downloaded movies stay in /var/lib/aiostreams-p2p-movies (DOWNLOAD_DIR); delete them yourself.
+  # Downloads stay in /var/lib/aiostreams-p2p-movies and -series (DOWNLOAD_DIR, SERIES_DIR); delete them yourself.
   rm -r /opt/aiostreams-p2p-bridge /etc/aiostreams-p2p-bridge.env /etc/systemd/system/aiostreams-p2p-*.service /var/lib/aiostreams-p2p-torrserver
   systemctl daemon-reload && userdel aiostreams-p2p
   ```
@@ -139,12 +139,13 @@ open it.
 Open a movie or episode page in Jellyfin, wait a few seconds for the versions to appear, then play.
 The first start of a torrent takes from a few seconds to about a minute (see limitations).
 
-### 5. Download requested movies (optional)
+### 5. Download requested movies and series (optional)
 
-Request a movie in Seerr (or Jellyseerr or Overseerr, which have the same API) and the bridge
-downloads the whole file, from the torrents AIOStreams finds. You choose the torrent yourself, or set
-a language and a resolution and get the fastest one. It needs no Radarr and no other torrent client:
-TorrServer does the download.
+Request a movie or seasons of a series in Seerr (or Jellyseerr or Overseerr, which have the same API)
+and the bridge downloads the whole file, from the torrents AIOStreams finds. You choose the torrent
+yourself, or set a language and a resolution and get the fastest one. It needs no Radarr or Sonarr and
+no other torrent client: TorrServer does the download. With four movies at once, TorrServer used up to
+1.5 GB of memory in tests, so keep about 2 GB free.
 
 1. Fill in these lines in `/etc/aiostreams-p2p-bridge.env` (Docker: `.env`):
    - `SEERR_URL`: e.g. `http://127.0.0.1:5055` (Docker: the server's LAN IP instead of `127.0.0.1`)
@@ -155,10 +156,10 @@ TorrServer does the download.
      config without filters gives you the most choice.
    - `PAGE_PASSWORD`: with the installer it is already there; with Docker, make one up.
 2. `systemctl restart aiostreams-p2p-bridge`. The log says `Downloading requested movies to …`.
-   With Docker, run `mkdir movies && chown 1000:1000 movies` first, then `docker compose up -d --build`.
+   With Docker, run `mkdir movies series && chown 1000:1000 movies series` first, then `docker compose up -d --build`.
 3. In Jellyfin, add a separate **Movies** library with the folder `/var/lib/aiostreams-p2p-movies`
-   (Docker: `./movies`).
-4. In Seerr, **Settings → Jellyfin**, enable that library and not the one with Gelato's titles. Seerr
+   (Docker: `./movies`) and a **Shows** library with `/var/lib/aiostreams-p2p-series` (Docker: `./series`).
+4. In Seerr, **Settings → Jellyfin**, enable those libraries and not the ones with Gelato's titles. Seerr
    takes every title in an enabled library as available, and you couldn't request it. If you set up
    Gelato's own Seerr webhook, turn it off.
 
@@ -176,6 +177,8 @@ Open `http://<server IP>:8098`. The browser asks for a user name (anything) and 
 - **By hand:** open a movie and press **Download this** next to a torrent. That stops a running download
   of the movie, removes its partial file and goes before other waiting movies. The bridge never swaps a
   torrent you chose; **Back to automatic** undoes it.
+- **Series:** open a series and then an episode. A torrent you choose there is also used for the later
+  episodes of that season that are in it.
 
 #### Choose the language and resolution in Seerr
 
@@ -204,26 +207,49 @@ torrent with that language and resolution, whatever the page's own setting says.
   and make a new one.
 - A request made while the bridge is down fails; press **Retry** in Seerr.
 
+For series, add the bridge as a Sonarr server too: **Add Sonarr Server** with the same values, plus
+**URL Base** `/series` and the **External URL** `http://<server IP>:8098` without it. Series requests need
+this: without a Sonarr server Seerr can't offer the profiles.
+
+#### Series
+
+- The bridge downloads the seasons you request, episode by episode. Episodes that haven't aired yet follow
+  after the date Seerr has for them, as soon as there is a torrent. A new season needs a new request.
+- Seerr closes a season when Jellyfin has as many episodes as Seerr's list. Episodes added to that list
+  later need a new request.
+- To change the language or resolution, delete the request and make a new one. Running downloads start over;
+  episodes that are complete stay as they are.
+- The first episode picks the torrent as with movies. The next ones take the same torrent without a test
+  when it contains them, such as a season pack, and otherwise get their own. Only the episodes' files are
+  downloaded, and only when their names or the addon say they are the right ones.
+- Episodes go to `Name (Year) [tvdbid-…]/Season 01/Name S01E01.mkv`.
+- An episode you delete stays deleted while its season is still requested; choose a torrent by hand to get it
+  again. **Remove from Sonarr** in Seerr deletes the whole series.
+- Specials are left out. Anime follows the season numbers Seerr shows, so releases with one continuous count
+  may not be found.
+
 #### How it works
 
-The bridge looks for approved requests every minute and downloads up to four movies at the same time.
-The others wait, and a movie with a torrent chosen by hand goes first. A movie appears in Jellyfin
-only when it is complete, and Seerr marks it available after its next Jellyfin scan. Deleting a
-request in Seerr stops its download. An interrupted download continues where it stopped. When a
-torrent stalls, its partial file is kept until another torrent has more data, so one movie can briefly
-take the space of two. When no torrent works, the bridge searches again every hour.
+The bridge looks for approved requests every minute and downloads up to four files at the same time.
+The others wait: first what has a torrent chosen by hand, then movies, then episodes. A file appears
+in Jellyfin only when it is complete, and Seerr marks it available after its next Jellyfin scan.
+Deleting a request in Seerr stops its downloads. An interrupted download continues where it stopped.
+When a torrent stalls, its partial file is kept until another torrent has more data, so one movie can
+briefly take the space of two. When no torrent works, the bridge searches again every hour.
 
 | Setting | Default | |
 |---|---|---|
 | `DOWNLOAD_DIR` | `/var/lib/aiostreams-p2p-movies` | For another disk, change it and run the install command again, which creates the folder. A folder that already exists must be writable by the `aiostreams-p2p` user. |
+| `SERIES_DIR` | `/var/lib/aiostreams-p2p-series` | The same for series. Without it, series requests are ignored. |
 | `MAX_MOVIE_GB` | `120` | Larger torrents are skipped. |
+| `MAX_EPISODE_GB` | `20` | The same for one episode; the size of a whole season doesn't matter. |
 | `MIN_FREE_GB` | `20` | A download that would leave less free space than this doesn't start. What the running downloads still need counts as taken. |
 | `PAGE_PORT` | `8098` | The port of the page. With Docker, change it in `docker-compose.yml` instead. |
 | `PAGE_PASSWORD` | random | Without a password the page and the profiles in Seerr are off. |
 | `PROFILE_LANGUAGES` | `Spanish,Latino,English` | The languages Seerr offers. |
 
-Nothing is deleted automatically: delete a movie in Jellyfin or Seerr when you no longer want it. Series
-requests are ignored for now.
+Nothing is deleted automatically: delete a movie or an episode in Jellyfin or Seerr when you no
+longer want it.
 
 ## TorrServer settings
 
@@ -272,7 +298,8 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
   fewer peers.
 - **Season packs.** The bridge picks the file by the name the addon gives. Without a name it uses the
   addon's file index, which matches for the usual (sorted) torrents, and otherwise the largest file.
-- **Slow downloads can hold up the queue.** With four running, the next movie waits. A torrent
+  Downloads of episodes are stricter, see [Series](#series).
+- **Slow downloads can hold up the queue.** With four running, the next one waits. A torrent
   you chose by hand, or one taken in AIOStreams' order, is given up only after 5 minutes without data.
 - **Languages come from the torrent's name.** Many English releases don't state a language. They don't
   match "English", but you can choose them by hand.

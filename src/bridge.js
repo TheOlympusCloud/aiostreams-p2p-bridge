@@ -2,6 +2,7 @@ import http from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { LANGUAGES } from './choices.js';
+import { pickEpisode } from './series.js';
 
 const UPSTREAM_TIMEOUT_MS = 8000;
 // TorrServer itself waits 1 min + its disconnect timeout for a torrent's metadata.
@@ -76,7 +77,9 @@ function readDownloads(env, positive) {
     searchUrl: `${aiostreams}/api/v1/search`,
     searchLogin: `Basic ${Buffer.from(`${user}:${decodeURIComponent(password)}`).toString('base64')}`,
     dir: env.DOWNLOAD_DIR,
+    seriesDir: env.SERIES_DIR || null, // series requests are ignored without it
     maxBytes: positive('MAX_MOVIE_GB', 120) * 1e9,
+    maxEpisodeBytes: positive('MAX_EPISODE_GB', 20) * 1e9,
     minFreeBytes: positive('MIN_FREE_GB', 20) * 1e9,
     pagePort: positive('PAGE_PORT', 8098),
     pagePassword: env.PAGE_PASSWORD,
@@ -157,7 +160,7 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function play(req, res, ts, hash, fileIdx, filename, trackers) {
+async function play(req, res, ts, hash, fileIdx, filename, trackers, episode) {
   const aborted = new AbortController();
   res.on('close', () => aborted.abort());
   const link = encodeURIComponent(
@@ -177,8 +180,9 @@ async function play(req, res, ts, hash, fileIdx, filename, trackers) {
     console.warn(`no metadata for ${hash}: ${stat.message ?? `TorrServer HTTP ${stat.status}`}`);
     return sendJson(res, 504, { error: 'torrent metadata not found in time (no peers?)' });
   }
-  const file = pickFile((await stat.json()).file_stats ?? [], fileIdx, filename);
-  if (!file) return sendJson(res, 404, { error: 'torrent has no files' });
+  const files = (await stat.json()).file_stats ?? [];
+  const file = episode ? pickEpisode(files, episode, fileIdx, filename) : pickFile(files, fileIdx, filename);
+  if (!file) return sendJson(res, 404, { error: 'the torrent does not have this video' });
 
   const name = encodeURIComponent(file.path.split('/').pop());
   const upstream = await fetch(`${ts}/stream/${name}?link=${link}&index=${file.id}&play`, {
@@ -210,7 +214,10 @@ export function createBridge({ upstreams, publicUrl, torrServerUrl }) {
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/play\/([0-9a-f]{40})\/(-?\d+)(?:\/([^/]+))?$/.exec(path))) {
         const trackers = searchParams.getAll('tr').filter(isTracker);
-        return await play(req, res, torrServerUrl, m[1], Number(m[2]), m[3] && decodeURIComponent(m[3]), trackers);
+        // Only downloads name the episode, as 1x2: what they save has to be the right one.
+        const [, season, number] = /^(\d+)x(\d+)$/.exec(searchParams.get('episode')) ?? [];
+        const episode = season && { season: Number(season), episode: Number(number) };
+        return await play(req, res, torrServerUrl, m[1], Number(m[2]), m[3] && decodeURIComponent(m[3]), trackers, episode);
       }
       sendJson(res, 404, { error: 'not found' });
     } catch (err) {
