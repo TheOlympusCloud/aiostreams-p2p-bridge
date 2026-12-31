@@ -17,6 +17,11 @@ SERVICE_USER=aiostreams-p2p
 TS_VERSION=MatriX.152
 TS_STATE=/var/lib/aiostreams-p2p-torrserver
 
+# The value of a setting in the settings file.
+setting() {
+  sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1
+}
+
 fail() {
   echo "error: $*" >&2
   exit 1
@@ -78,6 +83,48 @@ EOF
   echo "Wrote the settings to $ENV_FILE"
 fi
 
+# Settings files from before the downloads get them on an update.
+if ! grep -q '^DOWNLOAD_DIR=' "$ENV_FILE"; then
+  cat >>"$ENV_FILE" <<'EOF'
+
+# Downloads the movies requested in Seerr (Jellyseerr, Overseerr) in full, with the torrents
+# AIOStreams finds. Fill in the first three to turn it on (see the README).
+SEERR_URL=
+SEERR_API_KEY=
+AIOSTREAMS_URL=
+DOWNLOAD_DIR=/var/lib/aiostreams-p2p-movies
+# Skip larger torrents, and downloads that would leave less free disk space than this.
+MAX_MOVIE_GB=120
+MIN_FREE_GB=20
+EOF
+fi
+if ! grep -q '^PAGE_PASSWORD=' "$ENV_FILE"; then
+  cat >>"$ENV_FILE" <<EOF
+
+# The page to choose torrents, languages and resolutions on, open to your network. Any user name
+# works with this password. Without a password the page is off.
+PAGE_PORT=8098
+PAGE_PASSWORD=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+EOF
+fi
+if ! grep -q '^PROFILE_LANGUAGES=' "$ENV_FILE"; then
+  cat >>"$ENV_FILE" <<'EOF'
+
+# The languages Seerr offers as quality profiles, by the names on the page, comma-separated.
+PROFILE_LANGUAGES=Spanish,Latino,English
+EOF
+fi
+# It holds the Seerr API key and the AIOStreams URL with its password; systemd reads it as root.
+chmod 600 "$ENV_FILE"
+
+download_dir="$(setting DOWNLOAD_DIR)"
+if [ -n "$download_dir" ] && [ ! -d "$download_dir" ]; then
+  # Files in it get Jellyfin's group, so a movie can be deleted from Jellyfin.
+  group="$SERVICE_USER"
+  if getent group jellyfin >/dev/null; then group=jellyfin; fi
+  install -d -o "$SERVICE_USER" -g "$group" -m 2775 "$download_dir"
+fi
+
 cat >"$UNIT_DIR/aiostreams-p2p-torrserver.service" <<EOF
 [Unit]
 Description=TorrServer for the AIOStreams P2P bridge
@@ -103,6 +150,7 @@ Wants=network-online.target aiostreams-p2p-torrserver.service
 [Service]
 User=$SERVICE_USER
 EnvironmentFile=$ENV_FILE
+UMask=0002
 ExecStart=$NODE $APP/src/index.js
 Restart=on-failure
 RestartSec=5
@@ -117,7 +165,9 @@ systemctl restart aiostreams-p2p-torrserver aiostreams-p2p-bridge
 
 sleep 2
 if systemctl is-active --quiet aiostreams-p2p-bridge; then
-  echo "Done. In AIOStreams, add $(sed -n 's/^PUBLIC_URL=//p' "$ENV_FILE")/manifest.json as a custom addon."
+  echo "Done. In AIOStreams, add $(setting PUBLIC_URL)/manifest.json as a custom addon."
+  echo "Downloads of requested movies start once SEERR_URL, SEERR_API_KEY and AIOSTREAMS_URL are set in $ENV_FILE."
+  echo "Then choose torrents on http://<this machine's IP>:$(setting PAGE_PORT) with the password $(setting PAGE_PASSWORD)"
 else
   echo "The bridge did not start; see: journalctl -u aiostreams-p2p-bridge -n 50" >&2
   exit 1

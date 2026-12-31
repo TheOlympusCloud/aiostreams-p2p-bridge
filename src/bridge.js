@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { LANGUAGES } from './choices.js';
 
 const UPSTREAM_TIMEOUT_MS = 8000;
 // TorrServer itself waits 1 min + its disconnect timeout for a torrent's metadata.
@@ -17,12 +18,14 @@ const MANIFEST = {
   catalogs: [],
 };
 
+/** The base URL of a Stremio addon, from the manifest URL people copy. */
+function addonBase(url) {
+  // An addon's Install button links to stremio://, which is the same addon over https.
+  return url.trim().replace(/^stremio:\/\//, 'https://').replace(/\/manifest\.json$/, '');
+}
+
 export function readConfig(env) {
-  const upstreams = (env.UPSTREAM_ADDONS ?? '')
-    .split(',')
-    // An addon's Install button links to stremio://, which is the same addon over https.
-    .map((u) => u.trim().replace(/^stremio:\/\//, 'https://').replace(/\/manifest\.json$/, ''))
-    .filter(Boolean);
+  const upstreams = (env.UPSTREAM_ADDONS ?? '').split(',').map(addonBase).filter(Boolean);
   if (!upstreams.length) throw new Error('UPSTREAM_ADDONS is not set: give one or more addon manifest URLs, comma-separated');
   if (!env.PUBLIC_URL) throw new Error('PUBLIC_URL is not set: give the URL Jellyfin reaches this bridge on');
   for (const url of [...upstreams, env.PUBLIC_URL]) {
@@ -33,6 +36,7 @@ export function readConfig(env) {
     if (!(value > 0)) throw new Error(`${name} must be a positive number`);
     return value;
   };
+  const downloads = readDownloads(env, positive);
   return {
     upstreams,
     publicUrl: env.PUBLIC_URL.replace(/\/+$/, ''),
@@ -43,7 +47,40 @@ export function readConfig(env) {
       CacheSize: positive('CACHE_SIZE_MB', 256) * 1024 * 1024,
       ConnectionsLimit: positive('CONNECTIONS_LIMIT', 50),
       TorrentDisconnectTimeout: positive('DISCONNECT_TIMEOUT', 60),
+      // Responsive reads can return data TorrServer has not verified: fine to watch, not to keep.
+      ResponsiveMode: !downloads,
     },
+    downloads,
+  };
+}
+
+/** The settings for downloading requested movies; null when it is not set up. */
+function readDownloads(env, positive) {
+  const required = ['SEERR_URL', 'SEERR_API_KEY', 'AIOSTREAMS_URL'];
+  if (!required.some((name) => env[name])) return null;
+  for (const name of [...required, 'DOWNLOAD_DIR']) {
+    if (!env[name]) throw new Error(`${name} is not set: downloading requests needs ${required.join(', ')} and DOWNLOAD_DIR`);
+  }
+  const seerrUrl = env.SEERR_URL.replace(/\/+$/, '');
+  // The search API takes the user and the password that are in the manifest URL.
+  const [, aiostreams, user, password] = /^(https?:\/\/.+)\/stremio\/([0-9a-f-]{36})\/([^/]+)$/i.exec(addonBase(env.AIOSTREAMS_URL)) ?? [];
+  if (!/^https?:\/\/[^/]/.test(seerrUrl)) throw new Error('SEERR_URL is not an http(s) URL');
+  // Without the value: it carries the password.
+  if (!password) throw new Error('AIOSTREAMS_URL is not the manifest URL of a saved AIOStreams configuration (http://…/stremio/<id>/<password>/manifest.json)');
+  const profileLanguages = [...new Set((env.PROFILE_LANGUAGES || 'Spanish,Latino,English').split(',').map((l) => l.trim()).filter(Boolean))];
+  const unknown = profileLanguages.find((l) => !LANGUAGES.includes(l));
+  if (unknown) throw new Error(`PROFILE_LANGUAGES: AIOStreams has no language ${unknown}. It has ${LANGUAGES.join(', ')}`);
+  return {
+    seerrUrl,
+    seerrApiKey: env.SEERR_API_KEY,
+    searchUrl: `${aiostreams}/api/v1/search`,
+    searchLogin: `Basic ${Buffer.from(`${user}:${decodeURIComponent(password)}`).toString('base64')}`,
+    dir: env.DOWNLOAD_DIR,
+    maxBytes: positive('MAX_MOVIE_GB', 120) * 1e9,
+    minFreeBytes: positive('MIN_FREE_GB', 20) * 1e9,
+    pagePort: positive('PAGE_PORT', 8098),
+    pagePassword: env.PAGE_PASSWORD,
+    profileLanguages,
   };
 }
 

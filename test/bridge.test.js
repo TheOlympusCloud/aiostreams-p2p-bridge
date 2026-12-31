@@ -98,7 +98,9 @@ test('readConfig needs the upstream addons and the public URL', () => {
     CacheSize: 512 * 1024 * 1024,
     ConnectionsLimit: 50,
     TorrentDisconnectTimeout: 60,
+    ResponsiveMode: true,
   });
+  assert.equal(cfg.downloads, null);
 });
 
 test('readConfig takes the stremio:// link an Install button gives and rejects other non-URLs', () => {
@@ -291,4 +293,19 @@ test('play tells an unreachable TorrServer apart from a torrent without peers', 
 test('applyTorrServerSettings changes only the given settings', async () => {
   await applyTorrServerSettings(`http://127.0.0.1:${torrServer.address().port}`, { CacheSize: 7, TorrentDisconnectTimeout: 60 });
   assert.deepEqual(seen.settings, { CacheSize: 7, ConnectionsLimit: 25, UseDisk: false, TorrentDisconnectTimeout: 60 });
+});
+
+test('readConfig takes the languages of the profiles and refuses one AIOStreams does not use', () => {
+  const env = {
+    UPSTREAM_ADDONS: 'https://a.example',
+    PUBLIC_URL: PUBLIC,
+    SEERR_URL: 'http://s.example',
+    SEERR_API_KEY: 'k',
+    AIOSTREAMS_URL: 'http://a.example/stremio/01234567-89ab-cdef-0123-456789abcdef/x/manifest.json',
+    DOWNLOAD_DIR: '/x',
+  };
+  const languages = (value) => readConfig({ ...env, PROFILE_LANGUAGES: value }).downloads.profileLanguages;
+  assert.deepEqual(languages(''), ['Spanish', 'Latino', 'English']);
+  assert.deepEqual(languages('French, Dual Audio,French,'), ['French', 'Dual Audio']);
+  assert.throws(() => languages('Spanish,Klingon'), /PROFILE_LANGUAGES: .*Klingon/);
 });

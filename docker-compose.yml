@@ -20,5 +20,10 @@ services:
     depends_on:
       - torrserver
     env_file: .env
+    environment:
+      DOWNLOAD_DIR: /movies
+    volumes:
+      - ./movies:/movies
     ports:
       - "8099:8099"
+      - "8098:8098"
