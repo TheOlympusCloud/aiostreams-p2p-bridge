@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { reason } from './downloads.js';
 
 // The names AIOStreams uses.
 const LANGUAGES = ['English', 'Japanese', 'Chinese', 'Russian', 'Arabic', 'Portuguese', 'Spanish', 'Latino', 'French', 'German', 'Italian', 'Korean', 'Hindi', 'Bengali', 'Punjabi', 'Marathi', 'Gujarati', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Thai', 'Vietnamese', 'Indonesian', 'Turkish', 'Hebrew', 'Persian', 'Ukrainian', 'Greek', 'Lithuanian', 'Latvian', 'Estonian', 'Polish', 'Czech', 'Slovak', 'Hungarian', 'Romanian', 'Bulgarian', 'Serbian', 'Croatian', 'Slovenian', 'Dutch', 'Danish', 'Finnish', 'Swedish', 'Norwegian', 'Malay', 'Multi', 'Dual Audio', 'Dubbed', 'Original'];
@@ -14,7 +15,6 @@ const HEADERS = {
 
 const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (text) => String(text).replace(/[&<>"']/g, (c) => ENTITIES[c]);
-const reason = (err) => err.cause?.message ?? err.message;
 
 function layout(title, body) {
   return `<!doctype html>

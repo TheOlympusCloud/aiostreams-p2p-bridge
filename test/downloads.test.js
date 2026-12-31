@@ -391,6 +391,23 @@ test('a manual choice stops the running download, removes its partial file and i
   assert.deepEqual(readdirSync(partial('')), []);
 });
 
+test('a torrent chosen while a search ends without a match is downloaded at the next poll', async () => {
+  streams = [play(GOOD, { parsedFile: { languages: ['English'], resolution: '1080p' } })];
+  const d = downloader();
+  d.setPreferences(SPANISH);
+  const [torrent] = await d.torrents(45745);
+  d.search = async (tmdbId) => {
+    delete d.search; // only the first search
+    const found = await d.search(tmdbId);
+    d.choose(45745, torrent);
+    return found;
+  };
+  await check(d);
+  assert.ok(!existsSync(file()));
+  await check(d);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
 test('a manual choice survives a restart, wins over a bigger partial file and is never swapped', async () => {
   const first = downloader();
   first.setPreferences(SPANISH);

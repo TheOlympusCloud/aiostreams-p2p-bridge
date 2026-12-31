@@ -43,7 +43,7 @@ export function matches({ languages, resolution }, wanted) {
 }
 
 const sizeOf = async (path) => (await stat(path).catch(() => null))?.size ?? 0;
-const reason = (err) => err.cause?.message ?? err.message;
+export const reason = (err) => err.cause?.message ?? err.message;
 
 /** Downloads the approved movie requests of Seerr, one at a time. */
 export class Downloader {
@@ -191,7 +191,7 @@ export class Downloader {
       this.running = { tmdbId, changed };
       try {
         await this.fetchMovie(tmdbId, changed.signal);
-        this.nextTry.set(id, Date.now() + RETRY_MS);
+        if (!changed.signal.aborted) this.nextTry.set(id, Date.now() + RETRY_MS);
       } catch (err) {
         // Seerr or AIOStreams is down or still starting: the next poll tries again.
         if (!changed.signal.aborted) this.report(tmdbId, reason(err));

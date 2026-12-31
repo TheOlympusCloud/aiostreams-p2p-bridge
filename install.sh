@@ -158,7 +158,7 @@ systemctl restart aiostreams-p2p-torrserver aiostreams-p2p-bridge
 
 sleep 2
 if systemctl is-active --quiet aiostreams-p2p-bridge; then
-  echo "Done. In AIOStreams, add $(sed -n 's/^PUBLIC_URL=//p' "$ENV_FILE")/manifest.json as a custom addon."
+  echo "Done. In AIOStreams, add $(setting PUBLIC_URL)/manifest.json as a custom addon."
   echo "Downloads of requested movies start once SEERR_URL, SEERR_API_KEY and AIOSTREAMS_URL are set in $ENV_FILE."
   echo "Then choose torrents on http://<this machine's IP>:$(setting PAGE_PORT) with the password $(setting PAGE_PASSWORD)"
 else
