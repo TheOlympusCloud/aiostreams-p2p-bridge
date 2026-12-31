@@ -166,10 +166,11 @@ TorrServer does the download.
 
 Open `http://<server IP>:8098`. The browser asks for a user name (anything) and `PAGE_PASSWORD`.
 
-- **Automatic:** set a language and a resolution. For each request the bridge tests every torrent that
-  has both, one after another for 20 seconds (at most about 200 MB each), and downloads the fastest.
-  When that one drops under a quarter of its measured speed for 10 minutes, it tests the others again
-  and switches if another one would finish sooner. If no torrent matches, it downloads nothing and the
+- **Automatic:** set a language and a resolution. For each request the bridge takes the torrents that
+  have both, tests the four with the most seeders at the same time for 10 seconds (at most about 100 MB
+  each), and downloads the fastest. If that would take more than half an hour, it tests the others
+  meanwhile and switches when one would finish sooner. When a download drops under a quarter of its
+  measured speed for 10 minutes, it tests again. If no torrent matches, it downloads nothing and the
   page says so. With "Any" for both, it takes AIOStreams' order without a test.
 - **By hand:** open a movie and press **Download this** next to a torrent. That stops a running download
   of the movie, removes its partial file and goes before other waiting movies. The bridge never swaps a
@@ -273,8 +274,8 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
   hand, or one taken in AIOStreams' order, is given up only after 5 minutes without data.
 - **Languages come from the torrent's name.** Many English releases don't state a language. They don't
   match "English", but you can choose them by hand.
-- **The speed test is a snapshot,** and testing many torrents takes a while: 20 seconds for each that
-  works, up to a minute for a dead one.
+- **The speed test is a snapshot.** A download starts after 10 to 20 seconds of testing when one of the
+  four most seeded torrents works. Four dead ones take up to a minute before the next four are tested.
 - **The page is plain HTTP.** Use it on your own network; for access from outside, put it behind a
   reverse proxy with HTTPS.
 - **No login on the bridge.** Anyone who can reach port 8099 can stream through it and make your
