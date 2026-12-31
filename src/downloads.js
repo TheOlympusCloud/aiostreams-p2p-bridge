@@ -65,7 +65,10 @@ async function download(url, part, { maxBytes, minFreeBytes }) {
 async function fetchMovie(config, tmdbId) {
   const { seerrUrl, seerrApiKey, aiostreamsUrl, dir } = config.downloads;
   const movie = await getJson('Seerr', `${seerrUrl}/api/v1/movie/${tmdbId}`, { 'x-api-key': seerrApiKey });
-  if (!/^tt\d+$/.test(movie.imdbId ?? '')) throw new Error(`${movie.title} has no IMDb id`);
+  if (!/^tt\d+$/.test(movie.imdbId ?? '')) {
+    console.warn(`${movie.title}: no IMDb id yet, next try in an hour`);
+    return;
+  }
   const name = movieName(movie);
   if ((await readdir(join(dir, name)).catch(() => [])).length) return;
 

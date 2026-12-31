@@ -212,8 +212,9 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
 - **4K and transcoding.** A 4K remux needs 40–80 Mbit/s from the swarm, and transcoding 4K HDR is
   heavy for the server. Play 4K on a client that Direct Plays HEVC/HDR (Jellyfin on a 4K TV,
   Android TV, Swiftfin/Infuse), not in the browser.
-- **Your home IP joins the swarm.** While something plays, TorrServer downloads from and uploads to
-  other peers with your IP, like Stremio does today. There's no VPN in this setup.
+- **Your home IP joins the swarm.** While something plays or a requested movie downloads,
+  TorrServer downloads from and uploads to other peers with your IP, like Stremio does today.
+  There's no VPN in this setup.
 - **No incoming peer connections.** Unless you forward TorrServer's BitTorrent port on your router,
   only outgoing connections are used. That's fine for popular torrents; very small swarms may find
   fewer peers.

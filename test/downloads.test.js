@@ -16,7 +16,7 @@ const VIDEO2 = Buffer.alloc(4096, 255);
 const REQUEST = { id: 7, type: 'movie', media: { tmdbId: 45745 } };
 
 // One server plays Seerr, AIOStreams and the bridge's own /play.
-let server, url, config, requests, streams, ranges, contentType, cutAt, noData;
+let server, url, config, requests, streams, ranges, contentType, cutAt, noData, imdbId, lookups;
 
 const play = (hash, extra = {}) => ({ url: `${url}/play/${hash}/0/Sintel.mp4`, behaviorHints: { filename: 'Sintel.mp4', ...extra } });
 const file = () => join(config.downloads.dir, NAME, `${NAME}.mp4`);
@@ -29,12 +29,17 @@ beforeEach(async () => {
   contentType = 'video/mp4';
   cutAt = null;
   noData = null;
+  imdbId = 'tt1727587';
+  lookups = 0;
   server = http.createServer((req, res) => {
     const json = (body) => res.end(JSON.stringify(body));
     if (req.url.startsWith('/api/')) {
       if (req.headers['x-api-key'] !== 'key') return res.writeHead(403).end();
       if (req.url.startsWith('/api/v1/request?filter=processing&')) return json({ results: requests });
-      if (req.url === '/api/v1/movie/45745') return json({ title: 'Sintel', releaseDate: '2010-09-27', imdbId: 'tt1727587' });
+      if (req.url === '/api/v1/movie/45745') {
+        lookups++;
+        return json({ title: 'Sintel', releaseDate: '2010-09-27', imdbId });
+      }
     }
     if (req.url === '/user/stream/movie/tt1727587.json') return json({ streams });
     const [, hash, fileIdx] = /^\/play\/([0-9a-f]{40})\/(\d+)\//.exec(req.url) ?? [];
@@ -196,6 +201,14 @@ test('a failing AIOStreams is asked again at the next poll', async () => {
   config.downloads.aiostreamsUrl = aiostreamsUrl;
   await checkRequests(config, nextTry);
   assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
+test('a movie without an IMDb id is not looked up again at every poll', async () => {
+  imdbId = null;
+  const nextTry = new Map();
+  await checkRequests(config, nextTry);
+  await checkRequests(config, nextTry);
+  assert.equal(lookups, 1);
 });
 
 test('a refusing Seerr changes nothing on the disk', async () => {
