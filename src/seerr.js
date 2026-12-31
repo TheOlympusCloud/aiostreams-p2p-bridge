@@ -9,12 +9,13 @@ const SEASON_MS = 60 * 60_000;
 // Seerr's MediaRequestStatus for a season that is in Jellyfin.
 const COMPLETED = 5;
 
-export async function getJson(name, url, headers) {
-  const get = () => fetch(url, { headers, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
+export async function getJson(name, url, headers, signal) {
+  const signals = () => AbortSignal.any([AbortSignal.timeout(API_TIMEOUT_MS), ...(signal ? [signal] : [])]);
+  const get = () => fetch(url, { headers, signal: signals() });
   let res = await get();
   // AIOStreams allows 5 searches in 10 seconds, and a season needs one for each episode.
   for (let tries = 0; res.status === 429 && tries < 10; tries++) {
-    await sleep((Number(res.headers.get('retry-after')) || 10) * 1000);
+    await sleep((Number(res.headers.get('retry-after')) || 10) * 1000, null, { signal });
     res = await get();
   }
   if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);

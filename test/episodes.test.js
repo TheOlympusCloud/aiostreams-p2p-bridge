@@ -16,7 +16,7 @@ const SPANISH = profiles(['Spanish']).find((p) => p.name === 'Spanish, 1080p').i
 const video = (hash, episode) => Buffer.alloc(SIZE, `${hash[0]}${episode}`);
 
 // One server plays Seerr, AIOStreams and the bridge's own /play.
-let server, url, config, requests, episodes, results, plays, hang, sonarr, broken, tooMany;
+let server, url, config, requests, episodes, results, plays, hang, sonarr, broken, tooMany, retryAfter;
 
 const season = (id, seasonNumber, extra = {}) => ({ id, type: 'tv', profileId: SPANISH, media: { tmdbId: 1399, tvdbId: 121 }, seasons: [{ seasonNumber, status: 2 }], ...extra });
 const torrent = (hash, extra = {}) => ({
@@ -51,6 +51,7 @@ beforeEach(async () => {
   sonarr = [];
   broken = () => false;
   tooMany = () => false;
+  retryAfter = '0.02';
   server = http.createServer((req, res) => {
     const json = (body) => res.end(JSON.stringify(body));
     const { pathname, searchParams } = new URL(req.url, 'http://x');
@@ -61,7 +62,7 @@ beforeEach(async () => {
     if (pathname === '/api/v1/settings/sonarr') return json(sonarr);
     const number = /^\/api\/v1\/tv\/1399\/season\/(\d+)$/.exec(pathname)?.[1];
     if (number) return json({ episodes: episodes[number] });
-    if (pathname === '/api/v1/search' && tooMany()) return res.writeHead(429, { 'retry-after': '0.02' }).end();
+    if (pathname === '/api/v1/search' && tooMany()) return res.writeHead(429, { 'retry-after': retryAfter }).end();
     if (pathname === '/api/v1/search') return json({ data: { results: results(searchParams.get('id'), searchParams.get('type')) } });
     if (pathname === '/torrents') return json({ bytes_read_useful_data: Date.now() });
     const [, hash] = /^\/play\/([0-9a-f]{40})\//.exec(pathname) ?? [];
@@ -168,6 +169,38 @@ test('a season follows the profile of its request, or the default of the server 
   assert.deepEqual(readFileSync(file('S01E01')), video(OTHER, '1x1'));
 });
 
+test('a new request with another language replaces the running downloads, except those chosen by hand', async () => {
+  const latino = profiles(['Latino']).find((p) => p.name === 'Latino, 1080p').id;
+  // The torrent chosen for the first episode has only that one, so the second one is automatic.
+  results = (id) => [
+    torrent(PACK),
+    torrent(OTHER, { parsedFile: { languages: ['Latino'], resolution: '1080p' } }),
+    ...(id.endsWith(':1') ? [torrent(SINGLE)] : []),
+  ];
+  hang = (hash) => hash !== OTHER;
+  const d = downloader();
+  const byHand = async (key, hash) => d.choose(key, (await d.torrents(key)).find((t) => t.hash === hash));
+  await d.checkRequests();
+  await byHand('tv121s1e1', SINGLE);
+  await byHand('tv121s1e3', PACK);
+  await idle(d);
+  await d.checkRequests();
+  await until(() => d.running.size === 3 && [...d.running.values()].every((job) => job.download));
+  const before = new Map(d.running);
+  requests = [season(8, 1, { profileId: latino })]; // Seerr no longer lists the old one
+  d.requested(121);
+  await d.checkRequests();
+  assert.deepEqual([1, 2, 3].map((n) => before.get(`tv121s1e${n}`).changed.signal.aborted), [false, true, false]);
+  assert.ok(!d.picks.has('tv121s1'), 'the old torrent is not reused');
+  await until(() => !d.running.has('tv121s1e2'));
+  await d.checkRequests();
+  await until(() => existsSync(file('S01E02')));
+  assert.deepEqual(readFileSync(file('S01E02')), video(OTHER, '1x2'));
+  assert.deepEqual([...d.running.keys()].sort(), ['tv121s1e1', 'tv121s1e3']);
+  server.closeAllConnections();
+  await idle(d);
+});
+
 test('movies go before waiting episodes', async () => {
   requests.push({ id: 8, type: 'movie', media: { tmdbId: 9 } });
   const d = downloader({ atOnce: 1 });
@@ -265,4 +298,16 @@ test('a search waits when AIOStreams gets too many', async () => {
   tooMany = () => ++searches % 2 === 1;
   await check(downloader());
   assert.deepEqual(have(), ['S01E01', 'S01E02', 'S01E03']);
+});
+
+test('a withdrawn request does not keep waiting for AIOStreams', async () => {
+  let searches = 0;
+  tooMany = () => ++searches > 0;
+  retryAfter = '60';
+  const d = downloader();
+  await d.checkRequests();
+  await until(() => searches === 1);
+  requests = [];
+  await d.checkRequests();
+  await until(() => !d.running.size);
 });

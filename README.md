@@ -141,10 +141,11 @@ The first start of a torrent takes from a few seconds to about a minute (see lim
 
 ### 5. Download requested movies and series (optional)
 
-Request a movie or seasons of a series in Seerr (or Jellyseerr or Overseerr, which have the same API) and the bridge
-downloads the whole file, from the torrents AIOStreams finds. You choose the torrent yourself, or set
-a language and a resolution and get the fastest one. It needs no Radarr or Sonarr and no other torrent client:
-TorrServer does the download.
+Request a movie or seasons of a series in Seerr (or Jellyseerr or Overseerr, which have the same API)
+and the bridge downloads the whole file, from the torrents AIOStreams finds. You choose the torrent
+yourself, or set a language and a resolution and get the fastest one. It needs no Radarr or Sonarr and
+no other torrent client: TorrServer does the download. With four movies at once, TorrServer used up to
+1.5 GB of memory in tests, so keep about 2 GB free.
 
 1. Fill in these lines in `/etc/aiostreams-p2p-bridge.env` (Docker: `.env`):
    - `SEERR_URL`: e.g. `http://127.0.0.1:5055` (Docker: the server's LAN IP instead of `127.0.0.1`)
@@ -214,6 +215,10 @@ this: without a Sonarr server Seerr can't offer the profiles.
 
 - The bridge downloads the seasons you request, episode by episode. Episodes that haven't aired yet follow
   after the date Seerr has for them, as soon as there is a torrent. A new season needs a new request.
+- Seerr closes a season when Jellyfin has as many episodes as Seerr's list. Episodes added to that list
+  later need a new request.
+- To change the language or resolution, delete the request and make a new one. Running downloads start over;
+  episodes that are complete stay as they are.
 - The first episode picks the torrent as with movies. The next ones take the same torrent without a test
   when it contains them, such as a season pack, and otherwise get their own. Only the episodes' files are
   downloaded, and only when their names or the addon say they are the right ones.

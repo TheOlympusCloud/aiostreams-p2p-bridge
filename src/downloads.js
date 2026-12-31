@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { toHttpStream } from './bridge.js';
 import { loadChoices, saveChoices } from './choices.js';
 import { getJson, Seerr } from './seerr.js';
@@ -166,7 +167,7 @@ export class Downloader {
   setPreferences({ language, resolution }) {
     if (language === this.choices.language && resolution === this.choices.resolution) return;
     this.save({ ...this.choices, language, resolution });
-    for (const [key, { changed }] of this.running) if (!this.chosen(key) && !this.profile(key)) changed.abort();
+    for (const [key, { changed, manual }] of this.running) if (!manual && !this.profile(key)) changed.abort();
     this.retry();
   }
 
@@ -237,14 +238,14 @@ export class Downloader {
     return (await this.seerr.requests()).filter(({ key }) => seriesDir || !parseKey(key));
   }
 
-  async search(key) {
+  async search(key, signal) {
     const { searchUrl, searchLogin } = this.config.downloads;
     const { publicUrl } = this.config;
     const episode = parseKey(key);
     const { imdbId } = await this.seerr.details(key);
     if (!isImdbId(imdbId)) throw new Error('no IMDb id yet');
     const query = episode ? `type=series&id=${imdbId}:${episode.season}:${episode.episode}` : `type=movie&id=${imdbId}`;
-    const { data } = await getJson('AIOStreams', `${searchUrl}?${query}`, { authorization: searchLogin });
+    const { data } = await getJson('AIOStreams', `${searchUrl}?${query}`, { authorization: searchLogin }, signal);
     const byPart = new Map();
     for (const { url: link, infoHash, fileIdx, sources, filename, size, folderSize, seeders, parsedFile } of data.results) {
       let url = link ?? toHttpStream({ infoHash, fileIdx, sources, behaviorHints: { filename } }, publicUrl)?.url;
@@ -327,7 +328,7 @@ export class Downloader {
     const found = [];
     for (const season of seasons) {
       try {
-        this.seasonProfiles.set(season.key, await this.seerr.profile(season));
+        this.setSeasonProfile(season.key, await this.seerr.profile(season));
         for (const e of await this.seerr.episodes(season.key)) {
           if (this.isDue(e) && !this.choices.finished[e.key]) found.push({ id: `${season.id}/${e.key}`, key: e.key });
         }
@@ -336,6 +337,14 @@ export class Downloader {
       }
     }
     return found;
+  }
+
+  /** A season requested again with another language or resolution starts over, like a movie does. */
+  setSeasonProfile(season, profile) {
+    if (isDeepStrictEqual(profile, this.seasonProfiles.get(season))) return;
+    this.seasonProfiles.set(season, profile);
+    this.picks.delete(season);
+    for (const [key, { changed, manual }] of this.running) if (seasonOf(key) === season && !manual) changed.abort();
   }
 
   startWaiting() {
@@ -404,24 +413,9 @@ export class Downloader {
     if (await this.isDownloaded(key)) return;
     await mkdir(this.incomplete(key), { recursive: true });
 
-    let manual = this.chosen(key);
-    // Another episode's choice: the same torrent, if it has this one too.
-    if (manual && manual.from !== key) manual = (await this.search(key)).find((c) => c.hash === manual.hash);
-    const pool = manual ? [manual] : await this.automatic(key);
+    const { pool, bySpeed, first } = await this.candidates(key, job);
     if (!pool.length) return;
-    const { language, resolution } = this.wanted(key);
-    const bySpeed = !manual && Boolean(language || resolution);
-    if (bySpeed) for (const { part } of pool) this.speeds.delete(part);
-    let queue = bySpeed ? [] : pool;
-    if (manual) await this.removePartials(key, (await this.partials(key)).filter((part) => part !== manual.part));
-    const pick = this.picks.get(seasonOf(key));
-    const same = !manual && pick && pool.find((c) => c.hash === pick.hash);
-    // The torrent of the last episode needs no test, unless this episode was started with another one.
-    if (same && (same === pool[0] || !(await this.partials(key)).includes(pool[0].part))) {
-      if (bySpeed) this.speeds.set(same.part, pick.speed);
-      queue = [{ ...same, speed: pick.speed, reused: true }, ...queue.filter((c) => c !== same)];
-    }
-
+    let queue = first;
     let failure;
     for (;;) {
       if (!queue.length && bySpeed) queue = await this.rank(key, this.untested(pool), changed, (n) => this.report(key, `Testing the speed of torrent ${n} of ${pool.length}`));
@@ -457,17 +451,41 @@ export class Downloader {
     this.report(key, failure ? `Nothing downloaded, next try in an hour. ${failure}` : `None of the ${pool.length} matching torrents works, next try in an hour`);
   }
 
+  /** The torrents to choose from, and those to start with. Without any, the others are tested `bySpeed`. */
+  async candidates(key, job) {
+    const { signal } = job.changed;
+    let manual = this.chosen(key);
+    // Another episode's choice: the same torrent, if it has this one too.
+    if (manual && manual.from !== key) manual = (await this.search(key, signal)).find((c) => c.hash === manual.hash);
+    job.manual = Boolean(manual);
+    if (manual) {
+      await this.removePartials(key, (await this.partials(key)).filter((part) => part !== manual.part));
+      return { pool: [manual], bySpeed: false, first: [manual] };
+    }
+    const pool = await this.automatic(key, signal);
+    const { language, resolution } = this.wanted(key);
+    const bySpeed = Boolean(language || resolution);
+    if (bySpeed) for (const { part } of pool) this.speeds.delete(part);
+    const first = bySpeed ? [] : pool;
+    const pick = this.picks.get(seasonOf(key));
+    const same = pick && pool.find((c) => c.hash === pick.hash);
+    // The torrent of the last episode needs no test, unless this episode was started with another one.
+    if (!same || (same !== pool[0] && (await this.partials(key)).includes(pool[0].part))) return { pool, bySpeed, first };
+    if (bySpeed) this.speeds.set(same.part, pick.speed);
+    return { pool, bySpeed, first: [{ ...same, speed: pick.speed, reused: true }, ...first.filter((c) => c !== same)] };
+  }
+
   limit(key) {
     const { maxBytes, maxEpisodeBytes } = this.config.downloads;
     return parseKey(key) ? { bytes: maxEpisodeBytes, setting: 'MAX_EPISODE_GB' } : { bytes: maxBytes, setting: 'MAX_MOVIE_GB' };
   }
 
   /** The torrents to try without a manual choice: those that match, started ones first. */
-  async automatic(key) {
+  async automatic(key, signal) {
     const { bytes } = this.limit(key);
     const preferences = this.wanted(key);
     const { language, resolution } = preferences;
-    const found = await this.search(key);
+    const found = await this.search(key, signal);
     const wanted = found.filter((c) => matches(c, preferences));
     // A partial file that is not in the results stays: an addon may have failed to answer.
     await this.removePartials(key, found.filter((c) => !wanted.includes(c)).map((c) => c.part));
