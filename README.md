@@ -142,14 +142,18 @@ The first start of a torrent takes from a few seconds to about a minute (see lim
 ### 5. Download requested movies (optional)
 
 Request a movie in Seerr (or Jellyseerr or Overseerr, which have the same API) and the bridge
-downloads the whole file, using your AIOStreams results in the order AIOStreams sorts them. It needs
-no Radarr and no other torrent client: TorrServer does the download.
+downloads the whole file, from the torrents AIOStreams finds. You choose the torrent yourself, or set
+a language and a resolution and get the fastest one. It needs no Radarr and no other torrent client:
+TorrServer does the download.
 
 1. Fill in these lines in `/etc/aiostreams-p2p-bridge.env` (Docker: `.env`):
    - `SEERR_URL`: e.g. `http://127.0.0.1:5055` (Docker: the server's LAN IP instead of `127.0.0.1`)
    - `SEERR_API_KEY`: in Seerr, **Settings → General → API Key**
-   - `AIOSTREAMS_URL`: the manifest URL of the AIOStreams config Gelato uses. It contains your
-     password, so keep it private.
+   - `AIOSTREAMS_URL`: the manifest URL of your AIOStreams config
+     (`http://…/stremio/<id>/<password>/manifest.json`). It contains your password, so keep it private.
+     The bridge only sees torrents that this config's filters and limits let through, so a second
+     config without filters gives you the most choice.
+   - `PAGE_PASSWORD`: with the installer it is already there; with Docker, make one up.
 2. `systemctl restart aiostreams-p2p-bridge`. The log says `Downloading requested movies to …`.
    With Docker, run `mkdir movies && chown 1000:1000 movies` first, then `docker compose up -d --build`.
 3. In Jellyfin, add a separate **Movies** library with the folder `/var/lib/aiostreams-p2p-movies`
@@ -157,6 +161,21 @@ no Radarr and no other torrent client: TorrServer does the download.
 4. In Seerr, **Settings → Jellyfin**, enable that library and not the one with Gelato's titles. Seerr
    takes every title in an enabled library as available, and you couldn't request it. If you set up
    Gelato's own Seerr webhook, turn it off.
+
+#### Choose the torrents
+
+Open `http://<server IP>:8098`. The browser asks for a user name (anything) and `PAGE_PASSWORD`.
+
+- **Automatic:** set a language and a resolution. For each request the bridge tests every torrent that
+  has both, one after another for 20 seconds (at most about 200 MB each), and downloads the fastest.
+  When that one drops under a quarter of its measured speed for 10 minutes, it tests the others again
+  and switches if another one would finish sooner. If no torrent matches, it downloads nothing and the
+  page says so. With "Any" for both, it takes AIOStreams' order without a test.
+- **By hand:** open a movie and press **Download this** next to a torrent. That stops a running download
+  of the movie, removes its partial file and goes before other waiting movies. The bridge never swaps a
+  torrent you chose; **Back to automatic** undoes it.
+
+#### How it works
 
 The bridge looks for approved requests every minute and downloads one movie at a time. A movie
 appears in Jellyfin only when it is complete, and Seerr marks it available after its next Jellyfin
@@ -167,8 +186,10 @@ torrent works, the bridge searches again every hour.
 | Setting | Default | |
 |---|---|---|
 | `DOWNLOAD_DIR` | `/var/lib/aiostreams-p2p-movies` | For another disk, change it and run the install command again, which creates the folder. A folder that already exists must be writable by the `aiostreams-p2p` user. |
-| `MAX_MOVIE_GB` | `15` | Larger torrents are skipped. |
+| `MAX_MOVIE_GB` | `120` | Larger torrents are skipped. |
 | `MIN_FREE_GB` | `20` | A download that would leave less free space than this doesn't start. |
+| `PAGE_PORT` | `8098` | The port of the page. With Docker, change it in `docker-compose.yml` instead. |
+| `PAGE_PASSWORD` | random | Without a password the page is off. |
 
 Nothing is deleted automatically: delete a movie in Jellyfin when you no longer want it. Series
 requests are ignored for now.
@@ -220,8 +241,14 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
   fewer peers.
 - **Season packs.** The bridge picks the file by the name the addon gives. Without a name it uses the
   addon's file index, which matches for the usual (sorted) torrents, and otherwise the largest file.
-- **Slow downloads hold up the queue.** A torrent is given up after 5 minutes without data, not for
-  being slow, and the next movie waits for it. Sorting by seeders in AIOStreams helps most.
+- **Slow downloads hold up the queue.** The next movie waits for the current one. A torrent you chose by
+  hand, or one taken in AIOStreams' order, is given up only after 5 minutes without data.
+- **Languages come from the torrent's name.** Many English releases don't state a language. They don't
+  match "English", but you can choose them by hand.
+- **The speed test is a snapshot,** and testing many torrents takes a while: 20 seconds for each that
+  works, up to a minute for a dead one.
+- **The page is plain HTTP.** Use it on your own network; for access from outside, put it behind a
+  reverse proxy with HTTPS.
 - **No login on the bridge.** Anyone who can reach port 8099 can stream through it and make your
   server join swarms. The installer keeps it on `127.0.0.1`; with Docker, keep it on your LAN and
   don't put it behind a public reverse proxy.

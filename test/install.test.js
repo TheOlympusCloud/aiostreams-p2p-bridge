@@ -55,6 +55,9 @@ test('install.sh installs the bridge and both services, listening on localhost o
   assert.match(settings, /^TORRSERVER_URL=http:\/\/127\.0\.0\.1:8090$/m);
 
   assert.match(settings, /^SEERR_URL=$/m);
+  assert.match(settings, /^MAX_MOVIE_GB=120$/m);
+  assert.match(settings, /^PAGE_PORT=8098$/m);
+  assert.match(settings, /^PAGE_PASSWORD=[0-9a-f]{24}$/m);
   assert.equal(statSync(join(dir, 'bridge.env')).mode & 0o777, 0o600);
 
   const ts = read('aiostreams-p2p-torrserver.service');
@@ -84,6 +87,16 @@ test('install.sh run again updates the code and keeps the settings', () => {
   run();
   assert.equal(read('bridge.env'), settings);
   assert.ok(!existsSync(join(app, 'src', 'stale.js')), 'old sources are replaced, not merged');
+});
+
+test('install.sh adds the page to settings that already have the downloads and shows its password', () => {
+  const { dir, run, read } = setup();
+  writeFileSync(join(dir, 'bridge.env'), 'PUBLIC_URL=http://127.0.0.1:8099\nDOWNLOAD_DIR=\nMAX_MOVIE_GB=15\n');
+  const output = run();
+  const settings = read('bridge.env');
+  assert.match(settings, /^MAX_MOVIE_GB=15$/m, 'a chosen limit stays');
+  const [, password] = /^PAGE_PASSWORD=(.+)$/m.exec(settings);
+  assert.ok(output.includes(password));
 });
 
 test('install.sh leaves the code readable by the service user under a strict root umask', () => {

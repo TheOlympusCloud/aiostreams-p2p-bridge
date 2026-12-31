@@ -26,3 +26,4 @@ services:
       - ./movies:/movies
     ports:
       - "8099:8099"
+      - "8098:8098"
