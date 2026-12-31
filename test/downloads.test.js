@@ -453,3 +453,70 @@ test('a damaged choices file is reported and left as it is', () => {
   assert.throws(downloader, /\.bridge\.json/);
   assert.equal(readFileSync(path, 'utf8'), '{"manual":');
 });
+
+test('each movie follows its own profile, and the preferences are for the others', async () => {
+  const d = downloader();
+  d.setPreferences({ language: 'German', resolution: '' });
+  d.setProfile(45745, SPANISH);
+  streams = [play(OTHER, { parsedFile: { languages: ['German'], resolution: '1080p' } }), play(GOOD)];
+  await check(downloader()); // also after a restart
+  assert.ok(ranges.length);
+  assert.ok(ranges.every(([hash]) => hash === GOOD));
+  assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
+test('another profile stops the running download and drops its partial file', async () => {
+  const d = downloader();
+  streams = [play(OTHER, { parsedFile: { languages: ['English'], resolution: '720p' } }), play(GOOD)];
+  hang(OTHER);
+  const running = check(d);
+  await until(() => existsSync(partial(partOf(play(OTHER)))));
+  d.setPreferences({ language: 'English', resolution: '' });
+  d.setProfile(45745, SPANISH);
+  await running;
+  await check(d);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+  assert.deepEqual(readdirSync(partial('')), []);
+});
+
+test('the preferences do not touch the running download of a movie with a profile, nor a profile one chosen by hand', async () => {
+  const d = downloader();
+  const changed = new AbortController();
+  d.setProfile(45745, SPANISH);
+  d.running = { tmdbId: 45745, changed };
+  d.setPreferences({ language: 'German', resolution: '' });
+  assert.ok(!changed.signal.aborted);
+  d.choices.manual[45745] = { part: 'x' };
+  d.setProfile(45745, { language: 'German', resolution: '' });
+  assert.ok(!changed.signal.aborted);
+});
+
+test('a removed movie is deleted with its partial files, and stays away until it is requested again', async () => {
+  const d = downloader();
+  await check(d);
+  mkdirSync(join(config.downloads.dir, 'Other movie'));
+  writeFileSync(partial('45745-x.part'), 'x');
+  writeFileSync(partial('4574-x.part'), 'x');
+  await d.remove(45745);
+  assert.deepEqual(readdirSync(config.downloads.dir).filter((f) => !f.startsWith('.')), ['Other movie']);
+  assert.deepEqual(readdirSync(partial('')), ['4574-x.part']);
+  d.nextTry.clear();
+  await check(d); // Seerr may still list the request
+  assert.ok(!existsSync(file()));
+  d.setProfile(45745, { language: '', resolution: '' });
+  await check(d);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
+test('removing a movie stops its running download', async () => {
+  const d = downloader();
+  streams = [play(OTHER)];
+  hang(OTHER);
+  const running = check(d);
+  await until(() => existsSync(partial(partOf(play(OTHER)))));
+  await d.remove(45745);
+  await running;
+  await check(d);
+  assert.deepEqual(readdirSync(partial('')), []);
+  assert.ok(!existsSync(file()));
+});

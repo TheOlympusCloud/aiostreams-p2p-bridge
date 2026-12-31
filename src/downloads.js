@@ -53,6 +53,7 @@ export class Downloader {
   nextTry = new Map(); // by request id: a movie requested again starts at once
   running = null;
   retestAt = 0;
+  removed = new Set(); // TMDB ids removed in Seerr, which may still list their requests
   outdated = false; // a choice was made since the queue was read
   wake = () => {};
 
@@ -99,8 +100,32 @@ export class Downloader {
   setPreferences({ language, resolution }) {
     if (language === this.choices.language && resolution === this.choices.resolution) return;
     this.save({ ...this.choices, language, resolution });
-    if (this.running && !this.choices.manual[this.running.tmdbId]) this.running.changed.abort();
+    const { manual, profiles } = this.choices;
+    if (this.running && !manual[this.running.tmdbId] && !profiles[this.running.tmdbId]) this.running.changed.abort();
     this.retry();
+  }
+
+  /** The language and resolution a movie was requested with in Seerr. They go before the preferences. */
+  setProfile(tmdbId, profile) {
+    this.removed.delete(tmdbId);
+    // Kept when the request is gone: Seerr sends the profile just before it lists the request.
+    this.save({ ...this.choices, profiles: { ...this.choices.profiles, [tmdbId]: profile } });
+    if (this.running?.tmdbId === tmdbId && !this.choices.manual[tmdbId]) this.running.changed.abort();
+    this.retry();
+  }
+
+  wanted(tmdbId) {
+    return this.choices.profiles[tmdbId] ?? this.choices;
+  }
+
+  /** Deletes what was downloaded of a movie. */
+  async remove(tmdbId) {
+    const movie = await this.details(tmdbId);
+    this.removed.add(tmdbId);
+    if (this.running?.tmdbId === tmdbId) this.running.changed.abort();
+    await mkdir(this.incomplete, { recursive: true });
+    await this.removePartials(await this.partials(tmdbId));
+    await rm(join(this.config.downloads.dir, movieName(movie)), { recursive: true, force: true });
   }
 
   save(choices) {
@@ -180,13 +205,14 @@ export class Downloader {
     for (const f of await readdir(this.incomplete)) {
       if (!wanted.has(f.split('-')[0])) await rm(join(this.incomplete, f)); // the request was withdrawn
     }
+    for (const tmdbId of this.removed) if (!wanted.has(String(tmdbId))) this.removed.delete(tmdbId);
     const manual = Object.entries(this.choices.manual);
     const kept = manual.filter(([tmdbId]) => wanted.has(tmdbId));
     if (kept.length < manual.length) this.save({ ...this.choices, manual: Object.fromEntries(kept) });
 
     const byHand = ({ tmdbId }) => Number(tmdbId in this.choices.manual);
     for (const { id, tmdbId } of requests.sort((a, b) => byHand(b) - byHand(a))) {
-      if (this.nextTry.get(id) > Date.now()) continue;
+      if (this.nextTry.get(id) > Date.now() || this.removed.has(tmdbId)) continue;
       const changed = new AbortController();
       this.running = { tmdbId, changed };
       try {
@@ -231,7 +257,7 @@ export class Downloader {
     if (!pool.length) return;
     let queue = pool;
     if (manual) await this.removePartials((await this.partials(tmdbId)).filter((part) => part !== manual.part));
-    else if (this.choices.language || this.choices.resolution) {
+    else if (this.wanted(tmdbId).language || this.wanted(tmdbId).resolution) {
       queue = await this.rank(pool, changed, (n) => this.report(tmdbId, `Testing the speed of torrent ${n} of ${pool.length}`));
       if (!queue.length) return this.report(tmdbId, `None of the ${pool.length} matching torrents works, next try in an hour`);
     }
@@ -270,9 +296,10 @@ export class Downloader {
   /** The torrents to try without a manual choice: those that match, started ones first. */
   async automatic(tmdbId) {
     const { maxBytes } = this.config.downloads;
-    const { language, resolution } = this.choices;
+    const preferences = this.wanted(tmdbId);
+    const { language, resolution } = preferences;
     const found = await this.search(tmdbId);
-    const wanted = found.filter((c) => matches(c, this.choices));
+    const wanted = found.filter((c) => matches(c, preferences));
     // A partial file that is not in the results stays: an addon may have failed to answer.
     await this.removePartials(found.filter((c) => !wanted.includes(c)).map((c) => c.part));
     const pool = wanted.filter((c) => !(c.size > maxBytes));

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { LANGUAGES } from './choices.js';
 
 const UPSTREAM_TIMEOUT_MS = 8000;
 // TorrServer itself waits 1 min + its disconnect timeout for a torrent's metadata.
@@ -66,6 +67,9 @@ function readDownloads(env, positive) {
   if (!/^https?:\/\/[^/]/.test(seerrUrl)) throw new Error('SEERR_URL is not an http(s) URL');
   // Without the value: it carries the password.
   if (!password) throw new Error('AIOSTREAMS_URL is not the manifest URL of a saved AIOStreams configuration (http://…/stremio/<id>/<password>/manifest.json)');
+  const profileLanguages = [...new Set((env.PROFILE_LANGUAGES || 'Spanish,Latino,English').split(',').map((l) => l.trim()).filter(Boolean))];
+  const unknown = profileLanguages.find((l) => !LANGUAGES.includes(l));
+  if (unknown) throw new Error(`PROFILE_LANGUAGES: AIOStreams has no language ${unknown}. It has ${LANGUAGES.join(', ')}`);
   return {
     seerrUrl,
     seerrApiKey: env.SEERR_API_KEY,
@@ -76,6 +80,7 @@ function readDownloads(env, positive) {
     minFreeBytes: positive('MIN_FREE_GB', 20) * 1e9,
     pagePort: positive('PAGE_PORT', 8098),
     pagePassword: env.PAGE_PASSWORD,
+    profileLanguages,
   };
 }
 

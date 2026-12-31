@@ -58,6 +58,7 @@ test('install.sh installs the bridge and both services, listening on localhost o
   assert.match(settings, /^MAX_MOVIE_GB=120$/m);
   assert.match(settings, /^PAGE_PORT=8098$/m);
   assert.match(settings, /^PAGE_PASSWORD=[0-9a-f]{24}$/m);
+  assert.match(settings, /^PROFILE_LANGUAGES=Spanish,Latino,English$/m);
   assert.equal(statSync(join(dir, 'bridge.env')).mode & 0o777, 0o600);
 
   const ts = read('aiostreams-p2p-torrserver.service');

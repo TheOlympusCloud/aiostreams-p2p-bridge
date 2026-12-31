@@ -1,11 +1,11 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { LANGUAGES, RESOLUTIONS, profileName } from './choices.js';
 import { reason } from './downloads.js';
+import { answerRadarr } from './radarr.js';
 
-// The names AIOStreams uses.
-const LANGUAGES = ['English', 'Japanese', 'Chinese', 'Russian', 'Arabic', 'Portuguese', 'Spanish', 'Latino', 'French', 'German', 'Italian', 'Korean', 'Hindi', 'Bengali', 'Punjabi', 'Marathi', 'Gujarati', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Thai', 'Vietnamese', 'Indonesian', 'Turkish', 'Hebrew', 'Persian', 'Ukrainian', 'Greek', 'Lithuanian', 'Latvian', 'Estonian', 'Polish', 'Czech', 'Slovak', 'Hungarian', 'Romanian', 'Bulgarian', 'Serbian', 'Croatian', 'Slovenian', 'Dutch', 'Danish', 'Finnish', 'Swedish', 'Norwegian', 'Malay', 'Multi', 'Dual Audio', 'Dubbed', 'Original'];
-const RESOLUTIONS = ['2160p', '1440p', '1080p', '720p', '576p', '480p'];
-const MAX_FORM_BYTES = 10_000;
+const MAX_BODY_BYTES = 10_000;
+const RADARR = '/api/v3';
 
 const HEADERS = {
   'content-type': 'text/html; charset=utf-8',
@@ -39,9 +39,10 @@ function select(name, label, values, current) {
   return `<label>${label} <select name="${name}"><option value="">Any</option>${options}</select></label>`;
 }
 
-function startPage({ language, resolution, manual }, movies, error) {
+function startPage({ language, resolution, manual, profiles }, movies, error) {
+  const choice = (tmdbId) => (manual[tmdbId] ? 'By hand' : profiles[tmdbId] ? profileName(profiles[tmdbId]) : 'Automatic');
   const rows = movies
-    .map((m) => `<tr><td><a href="/movie/${m.tmdbId}">${escape(m.title)}</a></td><td>${manual[m.tmdbId] ? 'By hand' : 'Automatic'}</td><td>${escape(m.status)}</td></tr>`)
+    .map((m) => `<tr><td><a href="/movie/${m.tmdbId}">${escape(m.title)}</a></td><td>${escape(choice(m.tmdbId))}</td><td>${escape(m.status)}</td></tr>`)
     .join('\n');
   const list = rows ? `<table><tr><th>Movie</th><th>Torrent</th><th>State</th></tr>\n${rows}</table>` : '<p>No movies are requested.</p>';
   return layout(
@@ -49,7 +50,7 @@ function startPage({ language, resolution, manual }, movies, error) {
     `<form method="post" action="/">
 <p>Automatic downloads take the fastest torrent with:</p>
 <p>${select('language', 'Language', LANGUAGES, language)} ${select('resolution', 'Resolution', RESOLUTIONS, resolution)} <button>Save</button></p>
-<p>With "Any" for both, they take the first torrent that works, in AIOStreams' order.</p>
+<p>With "Any" for both, they take the first torrent that works, in AIOStreams' order. A movie requested with a quality profile in Seerr follows that profile instead.</p>
 </form>
 ${error ? `<p role="alert">${escape(error)}</p>` : list}`
   );
@@ -89,22 +90,24 @@ ${error ? `<p role="alert">${escape(error)}</p>` : list}
   );
 }
 
-async function readForm(req) {
+async function readBody(req) {
   let body = '';
   for await (const chunk of req) {
     body += chunk;
-    if (body.length > MAX_FORM_BYTES) return null;
+    if (body.length > MAX_BODY_BYTES) return null;
   }
-  return new URLSearchParams(body);
+  return body;
 }
 
 /** The page to choose torrents on: open to the network, so everything needs the password. */
-export function createPage({ downloads: { pagePassword, maxBytes } }, downloader) {
+export function createPage({ downloads }, downloader) {
+  const { pagePassword, maxBytes } = downloads;
   const digest = (text) => createHash('sha256').update(text).digest();
+  const isPassword = (text) => timingSafeEqual(digest(text), digest(pagePassword));
   const allowed = ({ authorization = '' }) => {
     const [scheme, value = ''] = authorization.split(' ');
     const password = Buffer.from(value, 'base64').toString().replace(/^[^:]*:/, '');
-    return scheme === 'Basic' && timingSafeEqual(digest(password), digest(pagePassword));
+    return scheme === 'Basic' && isPassword(password);
   };
   // Browsers send the password along with a form on any website, so a change must come from this page.
   const fromThisPage = ({ origin, host }) => URL.canParse(origin) && new URL(origin).host === host;
@@ -113,8 +116,15 @@ export function createPage({ downloads: { pagePassword, maxBytes } }, downloader
     const send = (status, html, headers) => res.writeHead(status, { ...HEADERS, ...headers }).end(html);
     const refuse = (status, message, headers) => send(status, layout('Not possible', `<p>${escape(message)}</p>`), headers);
     try {
+      const { pathname: path, searchParams } = new URL(req.url, 'http://page');
+      if (path.startsWith(`${RADARR}/`)) {
+        const json = (status, body) => send(status, JSON.stringify(body), { 'content-type': 'application/json' });
+        if (!isPassword(searchParams.get('apikey') ?? '')) return json(401, { message: 'The API key is PAGE_PASSWORD in the settings.' });
+        const body = await readBody(req);
+        if (body === null) return json(413, { message: 'Too large' });
+        return json(...(await answerRadarr(req.method, path.slice(RADARR.length), searchParams.get('term'), body, downloads, downloader)));
+      }
       if (!allowed(req.headers)) return refuse(401, 'The password is PAGE_PASSWORD in the settings.', { 'www-authenticate': 'Basic realm="Requested movies"' });
-      const { pathname: path } = new URL(req.url, 'http://page');
       const tmdbId = Number(/^\/movie\/(\d+)$/.exec(path)?.[1]);
       if (path !== '/' && !tmdbId) return refuse(404, 'This page does not exist.');
       if (!['GET', 'POST'].includes(req.method)) return refuse(405, 'Only GET and POST work here.');
@@ -122,8 +132,9 @@ export function createPage({ downloads: { pagePassword, maxBytes } }, downloader
       let form;
       if (req.method === 'POST') {
         if (!fromThisPage(req.headers)) return refuse(403, 'This change did not come from this page.');
-        form = await readForm(req);
-        if (!form) return refuse(413, 'The form is too large.');
+        const body = await readBody(req);
+        if (body === null) return refuse(413, 'The form is too large.');
+        form = new URLSearchParams(body);
       }
 
       if (path === '/' && form) {

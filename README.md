@@ -175,6 +175,33 @@ Open `http://<server IP>:8098`. The browser asks for a user name (anything) and 
   of the movie, removes its partial file and goes before other waiting movies. The bridge never swaps a
   torrent you chose; **Back to automatic** undoes it.
 
+#### Choose the language and resolution in Seerr
+
+Seerr's request window can show a list such as "Spanish, 1080p". The bridge plays the part of a Radarr
+server for this; you need no Radarr. In Seerr, **Settings → Services → Add Radarr Server**:
+
+1. Turn on **Default Server** and give it any name.
+2. **Hostname** `127.0.0.1` when Seerr runs on the same machine, otherwise the bridge's IP. **Port** `8098`,
+   no SSL. **API Key**: your `PAGE_PASSWORD`.
+3. Press **Test**. Then choose the **Quality Profile** that is selected when you don't pick one, the only
+   **Root Folder**, and any **Minimum Availability**.
+4. **External URL**: `http://<server IP>:8098`, so links from Seerr open in your browser.
+5. Leave **Enable Scan** and **Tag Requests** off: the bridge supports neither, and with Tag Requests
+   every request fails.
+
+When you request a movie, choose under **Advanced → Quality Profile**. The bridge downloads the fastest
+torrent with that language and resolution, whatever the page's own setting says.
+
+- Only admins and users with the **Advanced Requests** or **Manage Requests** permission see the list.
+  The others get the default profile.
+- `PROFILE_LANGUAGES` sets the languages, by the names on the bridge's page. Seerr shows a change after
+  up to an hour.
+- **Open in Radarr**, in Seerr's **Manage** panel of a movie, opens its list of torrents to pick one by hand.
+- **Remove from Radarr**, in the same panel, deletes the downloaded movie from the disk.
+- Seerr can't change the profile of an approved request. Choose a torrent by hand, or delete the request
+  and make a new one.
+- A request made while the bridge is down fails; press **Retry** in Seerr.
+
 #### How it works
 
 The bridge looks for approved requests every minute and downloads one movie at a time. A movie
@@ -189,9 +216,10 @@ torrent works, the bridge searches again every hour.
 | `MAX_MOVIE_GB` | `120` | Larger torrents are skipped. |
 | `MIN_FREE_GB` | `20` | A download that would leave less free space than this doesn't start. |
 | `PAGE_PORT` | `8098` | The port of the page. With Docker, change it in `docker-compose.yml` instead. |
-| `PAGE_PASSWORD` | random | Without a password the page is off. |
+| `PAGE_PASSWORD` | random | Without a password the page and the profiles in Seerr are off. |
+| `PROFILE_LANGUAGES` | `Spanish,Latino,English` | The languages Seerr offers. |
 
-Nothing is deleted automatically: delete a movie in Jellyfin when you no longer want it. Series
+Nothing is deleted automatically: delete a movie in Jellyfin or Seerr when you no longer want it. Series
 requests are ignored for now.
 
 ## TorrServer settings

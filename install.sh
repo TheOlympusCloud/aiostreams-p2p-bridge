@@ -107,6 +107,13 @@ PAGE_PORT=8098
 PAGE_PASSWORD=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 EOF
 fi
+if ! grep -q '^PROFILE_LANGUAGES=' "$ENV_FILE"; then
+  cat >>"$ENV_FILE" <<'EOF'
+
+# The languages Seerr offers as quality profiles, by the names on the page, comma-separated.
+PROFILE_LANGUAGES=Spanish,Latino,English
+EOF
+fi
 # It holds the Seerr API key and the AIOStreams URL with its password; systemd reads it as root.
 chmod 600 "$ENV_FILE"
 

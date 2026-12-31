@@ -10,7 +10,7 @@ let page, url, calls, downloader;
 
 before(async () => {
   page = createPage({ downloads: { pagePassword: 'secret', maxBytes: 120e9 } }, {
-    choices: { language: 'Spanish', resolution: '1080p', manual: {} },
+    choices: { language: 'Spanish', resolution: '1080p', manual: {}, profiles: { 8: { language: 'Latino', resolution: '' } } },
     list: (...args) => downloader.list(...args),
     torrents: (...args) => downloader.torrents(...args),
     choose: (...args) => calls.push(['choose', ...args]),
@@ -49,6 +49,13 @@ test('the start page has the preferences and the requested movies', async () => 
   assert.match(html, /<option selected>Spanish<\/option>/);
   assert.match(html, /<option selected>1080p<\/option>/);
   assert.match(html, /<a href="\/movie\/9">A &amp; B \(2010\)<\/a>/);
+});
+
+test('the start page shows what decides the torrent of each movie', async () => {
+  downloader.list = async () => [8, 9].map((tmdbId) => ({ tmdbId, title: `M${tmdbId}`, status: 'Waiting', downloaded: false }));
+  const html = await (await get('/')).text();
+  assert.match(html, /M8<\/a><\/td><td>Latino, any resolution<\/td>/);
+  assert.match(html, /M9<\/a><\/td><td>Automatic<\/td>/);
 });
 
 test('a movie lists its torrents, escaped, and offers only those within the size limit', async () => {
