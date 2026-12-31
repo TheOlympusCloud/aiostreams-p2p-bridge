@@ -169,8 +169,8 @@ Open `http://<server IP>:8098`. The browser asks for a user name (anything) and 
 - **Automatic:** set a language and a resolution. For each request the bridge takes the torrents that
   have both, tests the four with the most seeders at the same time for 10 seconds (at most about 100 MB
   each), and downloads the fastest. If that would take more than half an hour, it tests the others
-  meanwhile and switches when one would finish sooner.
-  When a download drops under a quarter of its measured speed for 10 minutes, it tests again. If no torrent matches, it downloads nothing and the
+  meanwhile and switches when one would finish sooner. When a download drops under a quarter of its
+  measured speed for 10 minutes, it tests again. If no torrent matches, it downloads nothing and the
   page says so. With "Any" for both, it takes AIOStreams' order without a test.
 - **By hand:** open a movie and press **Download this** next to a torrent. That stops a running download
   of the movie, removes its partial file and goes before other waiting movies. The bridge never swaps a

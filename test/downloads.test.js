@@ -377,6 +377,52 @@ test('a long download starts before all torrents are tested, and moves to a fast
   assert.deepEqual(readFileSync(file()), VIDEO);
 });
 
+// Answers a speed test: the headers of a video, and no data that would complete it.
+const testOnly = (res) => {
+  res.writeHead(206, { 'content-type': 'video/mp4', 'content-range': 'bytes 0-4095/4096', 'content-length': 4096 }).flushHeaders();
+  return true;
+};
+
+test('a download that is faster than its test is kept when another torrent only beats the test', { timeout: 5000 }, async () => {
+  const d = new Downloader(config, { ...quick, longS: 0, slowMs: 60_000 });
+  d.setPreferences(SPANISH);
+  const dead = ['1', '2', '3'].map((c) => c.repeat(40));
+  streams = [...[GOOD, ...dead].map((hash) => play(hash, { seeders: 9 })), play(OTHER)];
+  speeds = { [GOOD]: 0.1, [OTHER]: 1 }; // bytes per millisecond
+  const plays = {};
+  onPlay = (hash, req, res) => {
+    plays[hash] = (plays[hash] ?? 0) + 1;
+    if (dead.includes(hash)) return res.writeHead(504).end();
+    testOnly(res);
+    if (hash === GOOD && plays[hash] === 2) {
+      res.write(VIDEO.subarray(0, 3000));
+      setTimeout(() => res.end(VIDEO.subarray(3000)), 400);
+    }
+    return true;
+  };
+  await check(d);
+  assert.deepEqual([plays[GOOD], plays[OTHER]], [2, 1]);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
+test('the other tested torrents are still tried when the ones of a switch both fail', { timeout: 5000 }, async () => {
+  const d = new Downloader(config, { ...quick, longS: 0 });
+  d.setPreferences(SPANISH);
+  streams = [...SLOW.map((hash) => play(hash, { seeders: 9 })), play(GOOD)];
+  speeds = Object.fromEntries([...SLOW.map((hash) => [hash, 100]), [SLOW[0], 500], [GOOD, 9000]]);
+  const plays = {};
+  onPlay = (hash, req, res) => {
+    plays[hash] = (plays[hash] ?? 0) + 1;
+    if (plays[hash] === 1) return testOnly(res);
+    if (hash === SLOW[0] && plays[hash] === 2) return testOnly(res); // the download that is left for GOOD
+    if (hash === SLOW[0] || hash === GOOD) return res.writeHead(504).end();
+    return false;
+  };
+  await check(d);
+  assert.deepEqual([plays[SLOW[0]], plays[GOOD]], [3, 2]);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
 test('a short download leaves the other torrents untested', async () => {
   const d = downloader();
   d.setPreferences(SPANISH);

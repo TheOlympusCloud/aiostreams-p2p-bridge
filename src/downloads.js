@@ -272,7 +272,7 @@ export class Downloader {
       try {
         const faster = await this.download(tmdbId, candidate, pool, changed);
         if (faster) {
-          queue = [...faster, candidate];
+          queue = [...faster, candidate, ...others.filter((c) => !faster.some((f) => f.part === c.part))];
           continue;
         }
       } catch (err) {
@@ -370,7 +370,13 @@ export class Downloader {
   /** Waits until another torrent would finish sooner than this download; gives those, fastest first. */
   async findFaster(candidate, pool, signal) {
     const part = join(this.incomplete, candidate.part);
-    const left = async () => secondsLeft({ ...candidate, have: await sizeOf(part) });
+    const [since, had] = [Date.now(), await sizeOf(part)];
+    const left = async () => {
+      const have = await sizeOf(part);
+      // Torrents tested together share the line, so the download can be much faster than its test.
+      const average = ((have - had) * 1000) / (Date.now() - since || 1);
+      return secondsLeft({ ...candidate, have, speed: Math.max(candidate.speed, average) });
+    };
     while (this.untested(pool).length && (await left()) > this.longS) {
       const found = await this.rank(this.untested(pool), signal);
       if (found.length && secondsLeft(found[0]) < (await left())) return found;
