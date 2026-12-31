@@ -340,7 +340,7 @@ test('automatic downloads the fastest torrent with the language and resolution, 
   };
   speeds = { [OTHER]: 100, [GOOD]: 5000 };
   await check(d);
-  assert.deepEqual(tested, [BAD, OTHER, GOOD]);
+  assert.deepEqual(tested.sort(), [GOOD, OTHER, BAD]);
   assert.deepEqual(readFileSync(file()), VIDEO);
 });
 
@@ -361,6 +361,43 @@ test('a download that becomes slow is replaced by one that finishes sooner', asy
   await check(d);
   assert.deepEqual(readFileSync(file()), VIDEO);
   assert.deepEqual(readdirSync(partial('')), []);
+});
+
+// Torrents that work but are slow, more seeded than GOOD and as many as are tested together.
+const SLOW = ['1', '2', '3', '4'].map((c) => c.repeat(40));
+
+test('a long download starts before all torrents are tested, and moves to a faster one found meanwhile', async () => {
+  const d = new Downloader(config, { ...quick, longS: 0 });
+  d.setPreferences(SPANISH);
+  streams = [...SLOW.map((hash) => play(hash, { seeders: 9 })), play(GOOD)];
+  speeds = Object.fromEntries([...SLOW.map((hash) => [hash, 100]), [GOOD, 9000]]);
+  const plays = hang(...SLOW);
+  await check(d);
+  assert.equal(SLOW.filter((hash) => plays[hash] === 2).length, 1, 'one of them had started');
+  assert.deepEqual(readFileSync(file()), VIDEO);
+});
+
+test('a short download leaves the other torrents untested', async () => {
+  const d = downloader();
+  d.setPreferences(SPANISH);
+  streams = [...SLOW.map((hash) => play(hash, { seeders: 9 })), play(GOOD)];
+  await check(d);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+  assert.ok(!ranges.some(([hash]) => hash === GOOD));
+});
+
+test('torrents that were not tested get their turn when the tested ones fail to download', async () => {
+  const d = downloader();
+  d.setPreferences(SPANISH);
+  streams = [...SLOW.map((hash) => play(hash, { seeders: 9 })), play(GOOD)];
+  const plays = {};
+  onPlay = (hash, req, res) => {
+    plays[hash] = (plays[hash] ?? 0) + 1;
+    if (hash === GOOD || plays[hash] === 1) return false;
+    return res.writeHead(504).end();
+  };
+  await check(d);
+  assert.deepEqual(readFileSync(file()), VIDEO);
 });
 
 test('a slow download goes on when no other torrent is better', async () => {

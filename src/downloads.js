@@ -17,6 +17,8 @@ const API_TIMEOUT_MS = 60_000;
 const SLOW_MS = 10 * 60_000;
 // Other torrents are tested again for a slow download at most this often.
 const RETEST_MS = 60 * 60_000;
+// A download that takes longer than this looks for a faster torrent among the untested ones.
+const LONG_S = 30 * 60;
 
 async function getJson(name, url, headers) {
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
@@ -57,10 +59,11 @@ export class Downloader {
   outdated = false; // a choice was made since the queue was read
   wake = () => {};
 
-  constructor(config, { test, slowMs = SLOW_MS } = {}) {
+  constructor(config, { test, slowMs = SLOW_MS, longS = LONG_S } = {}) {
     this.config = config;
     this.test = test;
     this.slowMs = slowMs;
+    this.longS = longS;
     this.incomplete = join(config.downloads.dir, '.incomplete');
     this.choices = loadChoices(config.downloads.dir);
   }
@@ -255,15 +258,16 @@ export class Downloader {
     const manual = this.choices.manual[tmdbId];
     const pool = manual ? [manual] : await this.automatic(tmdbId);
     if (!pool.length) return;
-    let queue = pool;
+    const { language, resolution } = this.wanted(tmdbId);
+    const bySpeed = !manual && Boolean(language || resolution);
+    if (bySpeed) for (const { part } of pool) this.speeds.delete(part);
+    let queue = bySpeed ? [] : pool;
     if (manual) await this.removePartials((await this.partials(tmdbId)).filter((part) => part !== manual.part));
-    else if (this.wanted(tmdbId).language || this.wanted(tmdbId).resolution) {
-      queue = await this.rank(pool, changed, (n) => this.report(tmdbId, `Testing the speed of torrent ${n} of ${pool.length}`));
-      if (!queue.length) return this.report(tmdbId, `None of the ${pool.length} matching torrents works, next try in an hour`);
-    }
 
     let failure;
-    while (queue.length) {
+    for (;;) {
+      if (!queue.length && bySpeed) queue = await this.rank(this.untested(pool), changed, (n) => this.report(tmdbId, `Testing the speed of torrent ${n} of ${pool.length}`));
+      if (!queue.length) break;
       const [candidate, ...others] = queue;
       try {
         const faster = await this.download(tmdbId, candidate, pool, changed);
@@ -290,7 +294,7 @@ export class Downloader {
       await this.removePartials(await this.partials(tmdbId));
       return this.report(tmdbId, 'Downloaded');
     }
-    this.report(tmdbId, `Nothing downloaded, next try in an hour. ${failure}`);
+    this.report(tmdbId, failure ? `Nothing downloaded, next try in an hour. ${failure}` : `None of the ${pool.length} matching torrents works, next try in an hour`);
   }
 
   /** The torrents to try without a manual choice: those that match, started ones first. */
@@ -311,13 +315,18 @@ export class Downloader {
     return [...started, ...pool.filter((c) => !started.includes(c))];
   }
 
-  rank(candidates, signal, onTest = () => {}) {
+  untested(pool) {
+    return pool.filter((c) => !this.speeds.has(c.part));
+  }
+
+  async rank(candidates, signal, onTest = () => {}) {
     let n = 0;
-    return rankBySpeed(candidates, async (candidate) => {
+    const withSize = await Promise.all(candidates.map(async (c) => ({ ...c, have: await sizeOf(join(this.incomplete, c.part)) })));
+    return rankBySpeed(withSize, async (candidate, late) => {
       onTest(++n);
-      const result = await measureSpeed(candidate, this.config.torrServerUrl, { ...this.test, signal });
+      const result = await measureSpeed(candidate, this.config.torrServerUrl, { ...this.test, signal: AbortSignal.any([signal, late]) });
       this.speeds.set(candidate.part, result.speed);
-      return { ...result, have: await sizeOf(join(this.incomplete, candidate.part)) };
+      return result;
     });
   }
 
@@ -358,9 +367,14 @@ export class Downloader {
     }
   }
 
-  /** Waits until a download is slow and another torrent would finish sooner; gives those, fastest first. */
+  /** Waits until another torrent would finish sooner than this download; gives those, fastest first. */
   async findFaster(candidate, pool, signal) {
     const part = join(this.incomplete, candidate.part);
+    const left = async () => secondsLeft({ ...candidate, have: await sizeOf(part) });
+    while (this.untested(pool).length && (await left()) > this.longS) {
+      const found = await this.rank(this.untested(pool), signal);
+      if (found.length && secondsLeft(found[0]) < (await left())) return found;
+    }
     for (let before = await sizeOf(part); ; ) {
       await sleep(this.slowMs, null, { signal });
       const have = await sizeOf(part);

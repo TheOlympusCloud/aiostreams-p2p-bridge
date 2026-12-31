@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { measureSpeed, rankBySpeed, secondsLeft } from '../src/speed.js';
 
 const HASH = 'a'.repeat(40);
@@ -59,22 +60,43 @@ test('measureSpeed ends at once when it is cancelled', async () => {
   await assert.rejects(withTorrent({ rate: 5e6 }, (c, ts) => measureSpeed(c, ts, { ms: 5000, signal })));
 });
 
-test('rankBySpeed tests the most seeded first and puts the fastest first, without the dead ones', async () => {
-  const speeds = { a: 1, b: 0, c: 9 };
+const measureFrom = (results, order = []) => async ({ name }, late) => {
+  order.push(name);
+  const { ms = 0, ...result } = results[name];
+  await sleep(ms, null, { signal: late });
+  return { total: 100, ...result };
+};
+const names = (list) => list.map((c) => c.name);
+
+test('rankBySpeed tests the most seeded together and puts the fastest first, without the dead ones', async () => {
   const order = [];
-  const ranked = await rankBySpeed([{ name: 'a', seeders: 50 }, { name: 'b' }, { name: 'c', seeders: 60 }], async (c) => {
-    order.push(c.name);
-    return { speed: speeds[c.name], total: 100, have: 0 };
-  });
-  assert.deepEqual(order, ['c', 'a', 'b']);
-  assert.deepEqual(ranked.map((c) => c.name), ['c', 'a']);
+  const candidates = [{ name: 'a', seeders: 50 }, { name: 'b' }, { name: 'c', seeders: 60 }, { name: 'd', seeders: 55 }];
+  const start = Date.now();
+  const results = { a: { speed: 9, ms: 200 }, b: { speed: 99, ms: 200 }, c: { speed: 0, ms: 200 }, d: { speed: 1, ms: 200 } };
+  assert.deepEqual(names(await rankBySpeed(candidates, measureFrom(results, order), { atOnce: 3 })), ['a', 'd']);
+  assert.deepEqual(order, ['c', 'd', 'a'], 'the others stay untested when one of these works');
+  assert.ok(Date.now() - start < 390, 'at the same time');
 });
 
-test('rankBySpeed continues a partial file when that finishes sooner than the fastest torrent', async () => {
-  const results = { a: { speed: 2, total: 100, have: 90 }, b: { speed: 9, total: 100, have: 0 } };
-  const rank = () => rankBySpeed([{ name: 'a' }, { name: 'b' }], async (c) => results[c.name]);
-  assert.deepEqual((await rank()).map((c) => c.name), ['a', 'b']);
-  results.a.have = 10;
-  assert.deepEqual((await rank()).map((c) => c.name), ['b', 'a']);
-  assert.equal(secondsLeft(results.a), 45);
+test('rankBySpeed goes on with the next torrents when the first ones are dead', async () => {
+  const results = { a: { speed: 0 }, b: { speed: 0 }, c: { speed: 3 } };
+  const rank = (list) => rankBySpeed(list.map((name) => ({ name })), measureFrom(results), { atOnce: 2 });
+  assert.deepEqual(names(await rank(['a', 'b', 'c'])), ['c']);
+  assert.deepEqual(names(await rank(['a', 'b'])), []);
+});
+
+test('rankBySpeed does not wait for a dead torrent once another one works', async () => {
+  const start = Date.now();
+  const results = { a: { speed: 3 }, b: { speed: 5, ms: 40 }, c: { speed: 0, ms: 5000 } };
+  const ranked = await rankBySpeed([{ name: 'a' }, { name: 'b' }, { name: 'c' }], measureFrom(results), { graceMs: 150 });
+  assert.deepEqual(names(ranked), ['b', 'a']);
+  assert.ok(Date.now() - start < 1000);
+});
+
+test('rankBySpeed always tests a partial file and continues it when that finishes sooner than the fastest torrent', async () => {
+  const results = { a: { speed: 2 }, b: { speed: 9 } };
+  const rank = (have) => rankBySpeed([{ name: 'b', seeders: 9, have: 0 }, { name: 'c', seeders: 5, have: 0 }, { name: 'a', have }], measureFrom({ ...results, c: { speed: 1 } }), { atOnce: 2 });
+  assert.deepEqual(names(await rank(90)), ['a', 'b']);
+  assert.deepEqual(names(await rank(10)), ['b', 'a']);
+  assert.equal(secondsLeft({ total: 100, have: 10, speed: 2 }), 45);
 });
