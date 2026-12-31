@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { mkdir, readdir, rename, rm, stat, statfs } from 'node:fs/promises';
+import { createWriteStream, statSync, statfsSync } from 'node:fs';
+import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -19,6 +19,8 @@ const SLOW_MS = 10 * 60_000;
 const RETEST_MS = 60 * 60_000;
 // A download that takes longer than this looks for a faster torrent among the untested ones.
 const LONG_S = 30 * 60;
+// Movies downloaded at the same time: one torrent alone rarely fills the line.
+const AT_ONCE = 4;
 
 async function getJson(name, url, headers) {
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
@@ -47,23 +49,24 @@ export function matches({ languages, resolution }, wanted) {
 const sizeOf = async (path) => (await stat(path).catch(() => null))?.size ?? 0;
 export const reason = (err) => err.cause?.message ?? err.message;
 
-/** Downloads the approved movie requests of Seerr, one at a time. */
+/** Downloads the approved movie requests of Seerr, a few at the same time. */
 export class Downloader {
   movies = new Map(); // Seerr's details by TMDB id
   status = new Map(); // what to show for a movie, by TMDB id
   speeds = new Map(); // measured speeds by partial file name
   nextTry = new Map(); // by request id: a movie requested again starts at once
-  running = null;
-  retestAt = 0;
+  queue = []; // the requests waiting for a free place
+  running = new Map(); // the downloads by TMDB id
   removed = new Set(); // TMDB ids removed in Seerr, which may still list their requests
   outdated = false; // a choice was made since the queue was read
   wake = () => {};
 
-  constructor(config, { test, slowMs = SLOW_MS, longS = LONG_S } = {}) {
+  constructor(config, { test, slowMs = SLOW_MS, longS = LONG_S, atOnce = AT_ONCE } = {}) {
     this.config = config;
     this.test = test;
     this.slowMs = slowMs;
     this.longS = longS;
+    this.atOnce = atOnce;
     this.incomplete = join(config.downloads.dir, '.incomplete');
     this.choices = loadChoices(config.downloads.dir);
   }
@@ -96,7 +99,7 @@ export class Downloader {
     const manual = { ...this.choices.manual, [tmdbId]: candidate };
     if (!candidate) delete manual[tmdbId];
     this.save({ ...this.choices, manual });
-    if (this.running?.tmdbId === tmdbId) this.running.changed.abort();
+    this.running.get(tmdbId)?.changed.abort();
     this.retry();
   }
 
@@ -104,7 +107,7 @@ export class Downloader {
     if (language === this.choices.language && resolution === this.choices.resolution) return;
     this.save({ ...this.choices, language, resolution });
     const { manual, profiles } = this.choices;
-    if (this.running && !manual[this.running.tmdbId] && !profiles[this.running.tmdbId]) this.running.changed.abort();
+    for (const [tmdbId, { changed }] of this.running) if (!manual[tmdbId] && !profiles[tmdbId]) changed.abort();
     this.retry();
   }
 
@@ -113,7 +116,7 @@ export class Downloader {
     this.removed.delete(tmdbId);
     // Kept when the request is gone: Seerr sends the profile just before it lists the request.
     this.save({ ...this.choices, profiles: { ...this.choices.profiles, [tmdbId]: profile } });
-    if (this.running?.tmdbId === tmdbId && !this.choices.manual[tmdbId]) this.running.changed.abort();
+    if (!this.choices.manual[tmdbId]) this.running.get(tmdbId)?.changed.abort();
     this.retry();
   }
 
@@ -125,7 +128,7 @@ export class Downloader {
   async remove(tmdbId) {
     const movie = await this.details(tmdbId);
     this.removed.add(tmdbId);
-    if (this.running?.tmdbId === tmdbId) this.running.changed.abort();
+    this.running.get(tmdbId)?.changed.abort();
     await mkdir(this.incomplete, { recursive: true });
     await this.removePartials(await this.partials(tmdbId));
     await rm(join(this.config.downloads.dir, movieName(movie)), { recursive: true, force: true });
@@ -138,12 +141,13 @@ export class Downloader {
 
   retry() {
     this.nextTry.clear();
+    this.queue = []; // in the old order
     this.outdated = true;
     this.wake();
   }
 
   async describe(tmdbId) {
-    const { part, total, name, since, before } = (this.running?.tmdbId === tmdbId && this.running.download) || {};
+    const { part, total, name, since, before } = this.running.get(tmdbId)?.download ?? {};
     if (!part) return this.status.get(tmdbId) ?? 'Waiting';
     const have = await sizeOf(part);
     const speed = (have - before) / Math.max((Date.now() - since) / 1000, 1);
@@ -205,8 +209,10 @@ export class Downloader {
     const requests = await this.requests();
     const wanted = new Set(requests.map((r) => String(r.tmdbId)));
     await mkdir(this.incomplete, { recursive: true });
+    // What is gone from the list was withdrawn.
+    for (const [tmdbId, { changed }] of this.running) if (!wanted.has(String(tmdbId))) changed.abort();
     for (const f of await readdir(this.incomplete)) {
-      if (!wanted.has(f.split('-')[0])) await rm(join(this.incomplete, f)); // the request was withdrawn
+      if (!wanted.has(f.split('-')[0])) await rm(join(this.incomplete, f), { force: true });
     }
     for (const tmdbId of this.removed) if (!wanted.has(String(tmdbId))) this.removed.delete(tmdbId);
     const manual = Object.entries(this.choices.manual);
@@ -214,20 +220,33 @@ export class Downloader {
     if (kept.length < manual.length) this.save({ ...this.choices, manual: Object.fromEntries(kept) });
 
     const byHand = ({ tmdbId }) => Number(tmdbId in this.choices.manual);
-    for (const { id, tmdbId } of requests.sort((a, b) => byHand(b) - byHand(a))) {
-      if (this.nextTry.get(id) > Date.now() || this.removed.has(tmdbId)) continue;
-      const changed = new AbortController();
-      this.running = { tmdbId, changed };
-      try {
-        await this.fetchMovie(tmdbId, changed.signal);
-        if (!changed.signal.aborted) this.nextTry.set(id, Date.now() + RETRY_MS);
-      } catch (err) {
-        // Seerr or AIOStreams is down or still starting: the next poll tries again.
-        if (!changed.signal.aborted) this.report(tmdbId, reason(err));
-      }
-      this.running = null;
-      if (this.outdated) return; // the next poll starts at once, with the new choice
+    this.queue = requests.sort((a, b) => byHand(b) - byHand(a));
+    this.startWaiting();
+  }
+
+  startWaiting() {
+    while (this.queue.length && this.running.size < this.atOnce) {
+      const { id, tmdbId } = this.queue.shift();
+      if (this.running.has(tmdbId) || this.nextTry.get(id) > Date.now() || this.removed.has(tmdbId)) continue;
+      this.run(id, tmdbId);
     }
+  }
+
+  async run(id, tmdbId) {
+    const job = { changed: new AbortController() };
+    const { signal } = job.changed;
+    this.running.set(tmdbId, job);
+    try {
+      await this.fetchMovie(tmdbId, job);
+      if (!signal.aborted) this.nextTry.set(id, Date.now() + RETRY_MS);
+    } catch (err) {
+      // Seerr or AIOStreams is down or still starting: the next poll tries again.
+      if (!signal.aborted) this.report(tmdbId, reason(err));
+    }
+    this.running.delete(tmdbId);
+    if (!signal.aborted) return this.startWaiting();
+    this.outdated = true; // a new poll decides what takes its place
+    this.wake();
   }
 
   report(tmdbId, text) {
@@ -246,7 +265,8 @@ export class Downloader {
     for (const part of parts) await rm(join(this.incomplete, part), { force: true });
   }
 
-  async fetchMovie(tmdbId, changed) {
+  async fetchMovie(tmdbId, job) {
+    const changed = job.changed.signal;
     const movie = await this.details(tmdbId);
     if (!isImdbId(movie.imdbId)) {
       this.report(tmdbId, 'No IMDb id yet, next try in an hour');
@@ -270,7 +290,7 @@ export class Downloader {
       if (!queue.length) break;
       const [candidate, ...others] = queue;
       try {
-        const faster = await this.download(tmdbId, candidate, pool, changed);
+        const faster = await this.download(tmdbId, candidate, pool, job);
         if (faster) {
           queue = [...faster, candidate, ...others.filter((c) => !faster.some((f) => f.part === c.part))];
           continue;
@@ -284,7 +304,7 @@ export class Downloader {
         queue = others;
         continue;
       } finally {
-        this.running.download = null;
+        job.download = null;
       }
       const name = movieName(movie);
       const { dir } = this.config.downloads;
@@ -330,25 +350,32 @@ export class Downloader {
     });
   }
 
+  /** The bytes the running downloads still need on the disk. */
+  stillToWrite() {
+    const left = ({ part, total }) => total - (statSync(part, { throwIfNoEntry: false })?.size ?? 0);
+    return [...this.running.values()].reduce((sum, { download }) => sum + (download ? left(download) : 0), 0);
+  }
+
   /** Completes the partial file of a torrent. Gives other torrents instead when they are faster by now. */
-  async download(tmdbId, candidate, pool, changed) {
+  async download(tmdbId, candidate, pool, job) {
     const { maxBytes, minFreeBytes } = this.config.downloads;
     const part = join(this.incomplete, candidate.part);
     const have = await sizeOf(part);
     // One byte back, so a file that is already complete is still a valid range.
     const start = Math.max(have - 1, 0);
     const stop = new AbortController();
-    const res = await fetch(candidate.url, { headers: { range: `bytes=${start}-` }, signal: AbortSignal.any([changed, stop.signal]) });
+    const res = await fetch(candidate.url, { headers: { range: `bytes=${start}-` }, signal: AbortSignal.any([job.changed.signal, stop.signal]) });
     let faster;
     try {
       const total = videoSize(res);
       if (total > maxBytes) throw new Error('larger than MAX_MOVIE_GB');
-      const { bavail, bsize } = await statfs(this.incomplete);
-      if (bavail * bsize - (total - start) < minFreeBytes) throw new Error('would leave less than MIN_FREE_GB on the disk');
+      // Nothing awaits from here until job.download is set, or two downloads could take the same space.
+      const { bavail, bsize } = statfsSync(this.incomplete);
+      if (bavail * bsize - this.stillToWrite() - (total - start) < minFreeBytes) throw new Error('would leave less than MIN_FREE_GB on the disk');
       this.report(tmdbId, `Downloading ${candidate.filename ?? candidate.hash}`);
-      this.running.download = { part, total, name: candidate.filename ?? candidate.hash, since: Date.now(), before: have };
+      job.download = { part, total, name: candidate.filename ?? candidate.hash, since: Date.now(), before: have };
       if (candidate.speed) {
-        this.findFaster({ ...candidate, total }, pool, stop.signal).then(
+        this.findFaster({ ...candidate, total }, pool, job, stop.signal).then(
           (found) => {
             faster = found;
             stop.abort();
@@ -368,7 +395,7 @@ export class Downloader {
   }
 
   /** Waits until another torrent would finish sooner than this download; gives those, fastest first. */
-  async findFaster(candidate, pool, signal) {
+  async findFaster(candidate, pool, job, signal) {
     const part = join(this.incomplete, candidate.part);
     const [since, had] = [Date.now(), await sizeOf(part)];
     const left = async () => {
@@ -386,8 +413,9 @@ export class Downloader {
       const have = await sizeOf(part);
       const speed = ((have - before) * 1000) / this.slowMs;
       before = have;
-      if (speed >= candidate.speed / 4 || Date.now() < this.retestAt) continue;
-      this.retestAt = Date.now() + RETEST_MS;
+      // Next to others a download only gets its share of the line.
+      if (speed * this.running.size >= candidate.speed / 4 || Date.now() < job.retestAt) continue;
+      job.retestAt = Date.now() + RETEST_MS;
       console.log(`${candidate.filename ?? candidate.hash} became slow, testing the other torrents`);
       const others = await this.rank(pool.filter((c) => c.part !== candidate.part), signal);
       if (others.length && secondsLeft(others[0]) < secondsLeft({ ...candidate, have, speed })) return others;

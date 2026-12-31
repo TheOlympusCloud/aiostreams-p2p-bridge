@@ -1,7 +1,7 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readConfig } from '../src/bridge.js';
@@ -18,7 +18,7 @@ const USER = '01234567-89ab-cdef-0123-456789abcdef';
 const REQUEST = { id: 7, type: 'movie', media: { tmdbId: 45745 } };
 
 // One server plays Seerr, AIOStreams and the bridge's own /play.
-let server, url, config, requests, streams, ranges, contentType, cutAt, noData, imdbId, lookups, speeds, onPlay, status, authorization;
+let server, url, config, requests, streams, ranges, contentType, cutAt, noData, imdbId, lookups, speeds, onPlay, status, authorization, others;
 
 // A result of AIOStreams' search API.
 const play = (hash, extra = {}) => ({
@@ -30,7 +30,10 @@ const play = (hash, extra = {}) => ({
 // The shortest tests and waits that still measure something.
 const quick = { test: { ms: 60, every: 10 }, slowMs: 150 };
 const downloader = () => new Downloader(config, quick);
-const check = (d = downloader()) => d.checkRequests();
+const check = async (d = downloader()) => {
+  await d.checkRequests();
+  while (d.running.size) await new Promise((resolve) => setTimeout(resolve, 5));
+};
 const file = () => join(config.downloads.dir, NAME, `${NAME}.mp4`);
 const partial = (name) => join(config.downloads.dir, '.incomplete', name);
 const partOf = (stream) => partName(45745, stream.url);
@@ -44,6 +47,7 @@ beforeEach(async () => {
   imdbId = 'tt1727587';
   lookups = 0;
   speeds = {};
+  others = {};
   onPlay = null;
   status = 200;
   const started = {};
@@ -54,12 +58,16 @@ beforeEach(async () => {
       return status === 200 ? json({ data: { results: streams } }) : res.writeHead(status).end();
     }
     if (req.url.startsWith('/api/')) {
-      if (req.headers['x-api-key'] !== 'key') return res.writeHead(403).end();
+      if (!req.url.startsWith('/api/v1/search') && req.headers['x-api-key'] !== 'key') return res.writeHead(403).end();
       if (req.url.startsWith('/api/v1/request?filter=processing&')) return json({ results: requests });
       if (req.url === '/api/v1/movie/45745') {
         lookups++;
         return json({ title: 'Sintel', releaseDate: '2010-09-27', imdbId });
       }
+      const id = /^\/api\/v1\/movie\/(\d+)$/.exec(req.url)?.[1];
+      if (others[id]) return json({ title: `Movie ${id}`, releaseDate: '2020-01-01', imdbId: `tt${id}` });
+      const found = others[/^\/api\/v1\/search\?type=movie&id=tt(\d+)$/.exec(req.url)?.[1]];
+      if (found) return json({ data: { results: found } });
       return res.writeHead(404).end();
     }
     if (req.url === '/torrents') {
@@ -282,7 +290,7 @@ test('a movie chosen by hand goes before older requests', async () => {
 test('a choice made during another download comes before the other waiting requests', async () => {
   const movie = (id) => ({ id, type: 'movie', media: { tmdbId: id } });
   requests = [movie(1), movie(2), movie(3)];
-  const d = downloader();
+  const d = new Downloader(config, { ...quick, atOnce: 1 });
   const order = [];
   d.fetchMovie = async (tmdbId) => {
     order.push(tmdbId);
@@ -566,7 +574,7 @@ test('the preferences do not touch the running download of a movie with a profil
   const d = downloader();
   const changed = new AbortController();
   d.setProfile(45745, SPANISH);
-  d.running = { tmdbId: 45745, changed };
+  d.running.set(45745, { changed });
   d.setPreferences({ language: 'German', resolution: '' });
   assert.ok(!changed.signal.aborted);
   d.choices.manual[45745] = { part: 'x' };
@@ -602,4 +610,103 @@ test('removing a movie stops its running download', async () => {
   await check(d);
   assert.deepEqual(readdirSync(partial('')), []);
   assert.ok(!existsSync(file()));
+});
+
+// Another requested movie, with one torrent of its own.
+const another = (tmdbId, hash, extra) => {
+  others[tmdbId] = [play(hash, extra)];
+  return { id: tmdbId, type: 'movie', media: { tmdbId } };
+};
+const partOfAnother = (tmdbId) => partial(partName(tmdbId, others[tmdbId][0].url));
+const stopAll = async (d) => {
+  for (const { changed } of d.running.values()) changed.abort();
+  await until(() => !d.running.size);
+};
+
+test('several movies download at once, and the next one starts when one is done', async () => {
+  requests = [another(1, SLOW[0]), another(2, SLOW[1]), another(3, SLOW[2])];
+  const d = new Downloader(config, { ...quick, atOnce: 2 });
+  hang(SLOW[0], SLOW[2]);
+  await d.checkRequests();
+  await until(() => existsSync(partOfAnother(1)) && existsSync(partOfAnother(3)));
+  assert.deepEqual((await d.list()).map((m) => m.status.split(' ')[0]), ['Downloading', 'Downloaded', 'Downloading']);
+  await stopAll(d);
+});
+
+test('a new request starts next to a running download, and a withdrawn one stops', async () => {
+  requests = [another(1, SLOW[0])];
+  const d = downloader();
+  hang(SLOW[0]);
+  await d.checkRequests();
+  await until(() => existsSync(partOfAnother(1)));
+  requests = [REQUEST];
+  await d.checkRequests();
+  await until(() => !d.running.size);
+  assert.deepEqual(readFileSync(file()), VIDEO);
+  await check(d);
+  assert.deepEqual(readdirSync(partial('')), []);
+});
+
+test('the torrent chosen by hand gets the next free place', async () => {
+  requests = [another(1, SLOW[0]), another(2, SLOW[1]), REQUEST];
+  const d = new Downloader(config, { ...quick, atOnce: 1 });
+  let finish;
+  const order = [];
+  d.fetchMovie = (tmdbId) => {
+    order.push(tmdbId);
+    return new Promise((resolve) => (finish = resolve));
+  };
+  await d.checkRequests();
+  d.choose(45745, { part: 'x' });
+  finish();
+  await until(() => !d.running.size);
+  await d.checkRequests();
+  assert.deepEqual(order, [1, 45745]);
+  finish();
+});
+
+test('the free space counts what the running downloads still have to write', async () => {
+  requests = [another(1, SLOW[0]), REQUEST];
+  const d = downloader();
+  const { bavail, bsize } = statfsSync(config.downloads.dir);
+  // Room for either movie, and other programs may write a little meanwhile.
+  const huge = Math.floor((bavail * bsize) / 2);
+  config.downloads.maxBytes = Infinity;
+  config.downloads.minFreeBytes = huge / 2;
+  onPlay = (hash, req, res) => {
+    res.writeHead(206, { 'content-type': 'video/mp4', 'content-range': `bytes 0-${huge - 1}/${huge}`, 'content-length': huge });
+    return res.write(VIDEO);
+  };
+  await d.checkRequests();
+  await until(() => d.running.size === 1);
+  const states = (await d.list()).map((m) => m.status);
+  assert.equal(states.filter((s) => s.startsWith('Downloading')).length, 1);
+  assert.equal(states.filter((s) => /MIN_FREE_GB/.test(s)).length, 1);
+  await stopAll(d);
+});
+
+test('sharing the line with other downloads does not make a download slow', async () => {
+  requests = [REQUEST];
+  streams = [play(GOOD, { seeders: 9 }), play(OTHER)];
+  const d = downloader();
+  d.setPreferences(SPANISH);
+  speeds = { [GOOD]: 60, [OTHER]: 30 };
+  const plays = {};
+  onPlay = (hash, req, res) => {
+    plays[hash] = (plays[hash] ?? 0) + 1;
+    testOnly(res);
+    if (plays[hash] === 2) {
+      // A fifth of its test: slow alone, a fair share next to three others.
+      const timer = setInterval(() => res.write(VIDEO.subarray(0, 120)), 10);
+      res.on('close', () => clearInterval(timer));
+    }
+    return true;
+  };
+  for (const id of [1, 2, 3]) d.running.set(id, { changed: new AbortController() });
+  await d.checkRequests();
+  await until(() => plays[GOOD] === 2);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(plays[OTHER], 1, 'not tested again');
+  d.running.get(45745).changed.abort();
+  await until(() => !d.running.has(45745));
 });
