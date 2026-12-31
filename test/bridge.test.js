@@ -98,7 +98,9 @@ test('readConfig needs the upstream addons and the public URL', () => {
     CacheSize: 512 * 1024 * 1024,
     ConnectionsLimit: 50,
     TorrentDisconnectTimeout: 60,
+    ResponsiveMode: true,
   });
+  assert.equal(cfg.downloads, null);
 });
 
 test('readConfig takes the stremio:// link an Install button gives and rejects other non-URLs', () => {

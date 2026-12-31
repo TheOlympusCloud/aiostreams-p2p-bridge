@@ -1,4 +1,5 @@
 import { readConfig, createBridge, applyTorrServerSettings } from './bridge.js';
+import { watchRequests } from './downloads.js';
 
 const config = readConfig(process.env);
 
@@ -12,6 +13,10 @@ for (let attempt = 1; ; attempt++) {
   try {
     await applyTorrServerSettings(config.torrServerUrl, config.torrServerSettings);
     console.log('TorrServer settings applied:', JSON.stringify(config.torrServerSettings));
+    if (config.downloads) {
+      console.log(`Downloading requested movies to ${config.downloads.dir}`);
+      watchRequests(config);
+    }
     break;
   } catch (err) {
     if (attempt === 30) {

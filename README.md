@@ -16,6 +16,9 @@ Jellyfin + Gelato ──▶ AIOStreams ──▶ P2P bridge ──▶ Torrentio 
 
 Clients never see these links: Gelato always streams through the Jellyfin server.
 
+It can also download the movies you request in Jellyseerr, so they play from disk: see
+[Download requested movies](#5-download-requested-movies-optional).
+
 ## Deploy (about 15 minutes)
 
 You need Jellyfin 12 with Gelato and AIOStreams already working (searching and opening titles in
@@ -54,6 +57,7 @@ curl http://127.0.0.1:8099/stream/movie/tt1727587.json   # streams with "url": "
 - **Uninstall:**
   ```sh
   systemctl disable --now aiostreams-p2p-bridge aiostreams-p2p-torrserver
+  # Downloaded movies stay in /var/lib/aiostreams-p2p-movies (DOWNLOAD_DIR); delete them yourself.
   rm -r /opt/aiostreams-p2p-bridge /etc/aiostreams-p2p-bridge.env /etc/systemd/system/aiostreams-p2p-*.service /var/lib/aiostreams-p2p-torrserver
   systemctl daemon-reload && userdel aiostreams-p2p
   ```
@@ -135,6 +139,39 @@ open it.
 Open a movie or episode page in Jellyfin, wait a few seconds for the versions to appear, then play.
 The first start of a torrent takes from a few seconds to about a minute (see limitations).
 
+### 5. Download requested movies (optional)
+
+Request a movie in Seerr (or Jellyseerr or Overseerr, which have the same API) and the bridge
+downloads the whole file, using your AIOStreams results in the order AIOStreams sorts them. It needs
+no Radarr and no other torrent client: TorrServer does the download.
+
+1. Fill in these lines in `/etc/aiostreams-p2p-bridge.env` (Docker: `.env`):
+   - `SEERR_URL`: e.g. `http://127.0.0.1:5055` (Docker: the server's LAN IP instead of `127.0.0.1`)
+   - `SEERR_API_KEY`: in Seerr, **Settings → General → API Key**
+   - `AIOSTREAMS_URL`: the manifest URL of the AIOStreams config Gelato uses. It contains your
+     password, so keep it private.
+2. `systemctl restart aiostreams-p2p-bridge`. The log says `Downloading requested movies to …`.
+   With Docker, run `mkdir movies && chown 1000:1000 movies` first, then `docker compose up -d --build`.
+3. In Jellyfin, add a separate **Movies** library with the folder `/var/lib/aiostreams-p2p-movies`
+   (Docker: `./movies`).
+4. In Seerr, **Settings → Jellyfin**, enable that library and not the one with Gelato's titles. Seerr
+   takes every title in an enabled library as available, and you couldn't request it. If you set up
+   Gelato's own Seerr webhook, turn it off.
+
+The bridge looks for approved requests every minute and downloads one movie at a time. A movie
+appears in Jellyfin only when it is complete, and Seerr marks it available after its next Jellyfin
+scan. An interrupted download continues where it stopped. When no torrent works, the bridge searches
+again every hour.
+
+| Setting | Default | |
+|---|---|---|
+| `DOWNLOAD_DIR` | `/var/lib/aiostreams-p2p-movies` | For another disk, change it and run the install command again, which creates the folder. A folder that already exists must be writable by the `aiostreams-p2p` user. |
+| `MAX_MOVIE_GB` | `15` | Larger torrents are skipped. |
+| `MIN_FREE_GB` | `20` | A download that would leave less free space than this doesn't start. |
+
+Nothing is deleted automatically: delete a movie in Jellyfin when you no longer want it. Series
+requests are ignored for now.
+
 ## TorrServer settings
 
 The bridge applies these to TorrServer every time it starts, from `/etc/aiostreams-p2p-bridge.env`
@@ -152,7 +189,10 @@ Settings the bridge leaves at TorrServer's defaults, on purpose:
   is written to disk, and the file is gone once the torrent disconnects.
 - **Preload**: TorrServer's default (50 % of the cache). It only applies when a player asks
   TorrServer to preload; Jellyfin starts reading at once, which fills the cache the same way.
-- **Read-ahead** (95 %) and **responsive mode** (on): already right for streaming.
+- **Read-ahead** (95 %): already right for streaming.
+
+**Responsive mode** is on, as in TorrServer's defaults, until you set up downloads. Then the bridge
+turns it off, so that only verified data is saved; starting a stream can take slightly longer.
 
 TorrServer's data (settings, torrent list) lives in `/var/lib/aiostreams-p2p-torrserver`
 (installer) or `./torrserver` (Docker). Its web UI has no login, so it only listens on `127.0.0.1`
@@ -178,6 +218,8 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
   fewer peers.
 - **Season packs.** The bridge picks the file by the name the addon gives. Without a name it uses the
   addon's file index, which matches for the usual (sorted) torrents, and otherwise the largest file.
+- **Slow downloads hold up the queue.** A torrent is given up after 5 minutes without data, not for
+  being slow, and the next movie waits for it. Sorting by seeders in AIOStreams helps most.
 - **No login on the bridge.** Anyone who can reach port 8099 can stream through it and make your
   server join swarms. The installer keeps it on `127.0.0.1`; with Docker, keep it on your LAN and
   don't put it behind a public reverse proxy.
@@ -185,7 +227,7 @@ lines under `torrserver`; then open `http://127.0.0.1:8090` on the server itself
 ## Troubleshooting
 
 - `journalctl -u aiostreams-p2p-bridge -f` (installer) or `docker compose logs -f bridge`: upstream
-  addon errors and torrents that got no metadata.
+  addon errors, torrents that got no metadata, and the progress of requested movies.
 - `journalctl -u aiostreams-p2p-torrserver -f` or `docker compose logs -f torrserver`: TorrServer
   itself.
 - Jellyfin **Dashboard → Logs**: lines with `Gelato`. `Invalid stream` or `P2P stream, skipping`

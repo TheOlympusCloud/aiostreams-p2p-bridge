@@ -78,6 +78,32 @@ EOF
   echo "Wrote the settings to $ENV_FILE"
 fi
 
+# Settings files from before the downloads get them on an update.
+if ! grep -q '^DOWNLOAD_DIR=' "$ENV_FILE"; then
+  cat >>"$ENV_FILE" <<'EOF'
+
+# Downloads the movies requested in Seerr (Jellyseerr, Overseerr) in full, with the torrents
+# AIOStreams finds. Fill in the first three to turn it on (see the README).
+SEERR_URL=
+SEERR_API_KEY=
+AIOSTREAMS_URL=
+DOWNLOAD_DIR=/var/lib/aiostreams-p2p-movies
+# Skip larger torrents, and downloads that would leave less free disk space than this.
+MAX_MOVIE_GB=15
+MIN_FREE_GB=20
+EOF
+fi
+# It holds the Seerr API key and the AIOStreams URL with its password; systemd reads it as root.
+chmod 600 "$ENV_FILE"
+
+download_dir="$(sed -n 's/^DOWNLOAD_DIR=//p' "$ENV_FILE" | tail -n 1)"
+if [ -n "$download_dir" ] && [ ! -d "$download_dir" ]; then
+  # Files in it get Jellyfin's group, so a movie can be deleted from Jellyfin.
+  group="$SERVICE_USER"
+  if getent group jellyfin >/dev/null; then group=jellyfin; fi
+  install -d -o "$SERVICE_USER" -g "$group" -m 2775 "$download_dir"
+fi
+
 cat >"$UNIT_DIR/aiostreams-p2p-torrserver.service" <<EOF
 [Unit]
 Description=TorrServer for the AIOStreams P2P bridge
@@ -103,6 +129,7 @@ Wants=network-online.target aiostreams-p2p-torrserver.service
 [Service]
 User=$SERVICE_USER
 EnvironmentFile=$ENV_FILE
+UMask=0002
 ExecStart=$NODE $APP/src/index.js
 Restart=on-failure
 RestartSec=5

@@ -19,6 +19,8 @@ function setup() {
   };
   stub('id', '[ "$1" = -u ] && echo 0 || exit 1');
   stub('useradd', `echo "useradd $*" >> ${dir}/calls`);
+  stub('getent', 'exit 0');
+  stub('install', `echo "install $*" >> ${dir}/calls`);
   stub('systemctl', `echo "systemctl $*" >> ${dir}/calls`);
   // The layout of GitHub's archive of a branch: everything under one top folder.
   const source = join(dir, 'main.tar.gz');
@@ -41,7 +43,7 @@ function setup() {
 }
 
 test('install.sh installs the bridge and both services, listening on localhost only', () => {
-  const { app, run, read } = setup();
+  const { dir, app, run, read } = setup();
   run();
   assert.ok(existsSync(join(app, 'src', 'bridge.js')));
   assert.ok(existsSync(join(app, 'package.json')));
@@ -51,6 +53,9 @@ test('install.sh installs the bridge and both services, listening on localhost o
   assert.match(settings, /^PUBLIC_URL=http:\/\/127\.0\.0\.1:8099$/m);
   assert.match(settings, /^HOST=127\.0\.0\.1$/m);
   assert.match(settings, /^TORRSERVER_URL=http:\/\/127\.0\.0\.1:8090$/m);
+
+  assert.match(settings, /^SEERR_URL=$/m);
+  assert.equal(statSync(join(dir, 'bridge.env')).mode & 0o777, 0o600);
 
   const ts = read('aiostreams-p2p-torrserver.service');
   assert.match(ts, new RegExp(`^ExecStart=${app}/torrserver --ip 127\\.0\\.0\\.1 --port 8090 --path /var/lib/aiostreams-p2p-torrserver$`, 'm'));
@@ -62,6 +67,7 @@ test('install.sh installs the bridge and both services, listening on localhost o
 
   const calls = read('calls');
   assert.match(calls, /^useradd --system .*aiostreams-p2p$/m);
+  assert.match(calls, /^install -d -o aiostreams-p2p -g jellyfin -m 2775 \/var\/lib\/aiostreams-p2p-movies$/m);
   assert.match(calls, /^systemctl enable aiostreams-p2p-torrserver aiostreams-p2p-bridge$/m);
   assert.match(calls, /^systemctl restart aiostreams-p2p-torrserver aiostreams-p2p-bridge$/m);
 });
@@ -72,7 +78,11 @@ test('install.sh run again updates the code and keeps the settings', () => {
   writeFileSync(join(dir, 'bridge.env'), 'UPSTREAM_ADDONS=https://mine.example/manifest.json\n');
   writeFileSync(join(app, 'src', 'stale.js'), '');
   run();
-  assert.equal(read('bridge.env'), 'UPSTREAM_ADDONS=https://mine.example/manifest.json\n');
+  const settings = read('bridge.env');
+  assert.match(settings, /^UPSTREAM_ADDONS=https:\/\/mine\.example\/manifest\.json\n/);
+  assert.match(settings, /^DOWNLOAD_DIR=/m, 'settings added since are appended');
+  run();
+  assert.equal(read('bridge.env'), settings);
   assert.ok(!existsSync(join(app, 'src', 'stale.js')), 'old sources are replaced, not merged');
 });
 
